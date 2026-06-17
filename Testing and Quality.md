@@ -178,8 +178,8 @@ Any failed command, unresolved P0/P1 incident, unexplained accounting drift, or 
 
 ## See also
 
-- [[Formal Verification]] — the Certora proof track.
-- [[Building and Contributing]] — environment setup and the pull-request checklist.
-- [[Protocol Invariants]] — the invariant inventory tests and rules map back to.
-- [[Risk and Liquidations]] — the liquidation behavior the liquidation test modules and the `BigRational` reference pin down.
+- [[Formal Verification]]: the Certora proof track.
+- [[Building and Contributing]]: environment setup and the pull-request checklist.
+- [[Protocol Invariants]]: the invariant inventory tests and rules map back to.
+- [[Risk and Liquidations]]: the liquidation behavior the liquidation test modules and the `BigRational` reference pin down.
 

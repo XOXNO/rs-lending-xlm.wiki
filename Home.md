@@ -15,31 +15,31 @@ Governance owns the controller and timelocks protocol-admin changes. The control
 ## Map of the wiki
 
 ### Contracts
-- [[Controller]] — the user-facing contract: accounts, market setup, risk, liquidation, flash loans, strategies.
-- [[Central Pool]] — the controller-owned liquidity contract: asset-keyed custody, indexes, reserves, rate updates, flash-loan settlement.
-- [[Governance and Timelock]] — controller ownership, admin-input validation, the ledger-based timelock, and emergency pause.
-- [[Oracle System]] — dual-source pricing with tolerance bands and the fail-closed policy for risk-increasing actions.
+- [[Controller]]: the user-facing contract for accounts, market setup, risk, liquidation, flash loans, strategies.
+- [[Central Pool]]: the controller-owned liquidity contract for asset-keyed custody, indexes, reserves, rate updates, flash-loan settlement.
+- [[Governance and Timelock]]: controller ownership, admin-input validation, the ledger-based timelock, and emergency pause.
+- [[Oracle System]]: dual-source pricing with tolerance bands and the fail-closed policy for risk-increasing actions.
 
 ### Protocol mechanics
-- [[Accounting and Numeric Domains]] — scaled balances, shared indexes, and the token / WAD / RAY numeric domains.
-- [[Risk and Liquidations]] — health factor, LTV and liquidation thresholds, e-mode, and the liquidation flow.
-- [[Flash Loans and Strategies]] — balance-snapshot flash loans and the balance-delta-validated aggregator strategies.
-- [[Protocol Invariants]] — the solvency, oracle, and accounting invariants the protocol maintains.
+- [[Accounting and Numeric Domains]]: scaled balances, shared indexes, and the token / WAD / RAY numeric domains.
+- [[Risk and Liquidations]]: health factor, LTV and liquidation thresholds, e-mode, and the liquidation flow.
+- [[Flash Loans and Strategies]]: balance-snapshot flash loans and the balance-delta-validated aggregator strategies.
+- [[Protocol Invariants]]: the solvency, oracle, and accounting invariants the protocol maintains.
 
 ### Design, security, and verification
-- [[Architecture Decisions]] — the ADRs behind the load-bearing design choices.
-- [[Security]] — reporting, safe harbor, and the protocol's security posture.
-- [[Formal Verification]] — the Certora proof setup and how to run it.
-- [[Testing and Quality]] — unit, integration, and property/fuzz testing, plus the verification bar.
+- [[Architecture Decisions]]: the ADRs behind the load-bearing design choices.
+- [[Security]]: reporting, safe harbor, and the protocol's security posture.
+- [[Formal Verification]]: the Certora proof setup and how to run it.
+- [[Testing and Quality]]: unit, integration, and property/fuzz testing, plus the verification bar.
 
 ### Development
-- [[Building and Contributing]] — toolchain, build, checks, and the pull-request flow.
+- [[Building and Contributing]]: toolchain, build, checks, and the pull-request flow.
 
 ## Repository
 
 The [source repository](https://github.com/XOXNO/rs-lending-xlm) holds the contracts, deployment tooling, architecture records, and verification assets. Key references:
 
 - [README](https://github.com/XOXNO/rs-lending-xlm/blob/main/README.md)
-- [SCF_BUILD_ARCHITECTURE.md](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md) — system topology and launch gates
+- [SCF_BUILD_ARCHITECTURE.md](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md): system topology and launch gates
 - [architecture/INVARIANTS.md](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/INVARIANTS.md)
 - [architecture/decisions/](https://github.com/XOXNO/rs-lending-xlm/tree/main/architecture/decisions)

@@ -180,8 +180,8 @@ A failed rule blocks the gate. A deferred or timed-out rule blocks it too, unles
 
 ## See also
 
-- [[Testing and Quality]] — the unit, integration, fuzz, and property layers, and the workspace verification bar.
-- [[Protocol Invariants]] — the invariant inventory each spec module maps back to.
-- [[Security]] — the safety properties and threat model these proofs support.
-- [[Architecture Decisions]] — the design rationale behind the verified behavior.
+- [[Testing and Quality]]: the unit, integration, fuzz, and property layers, and the workspace verification bar.
+- [[Protocol Invariants]]: the invariant inventory each spec module maps back to.
+- [[Security]]: the safety properties and threat model these proofs support.
+- [[Architecture Decisions]]: the design rationale behind the verified behavior.
 
