@@ -30,6 +30,8 @@ borrow_actual = scaled_debt   * borrow_index / RAY
 
 For a fixed scaled amount, a higher index reconstructs a higher actual balance. Storage writes update the scaled share; views and solvency checks derive the actual amount from the current index. [[Architecture Decisions]] records this choice in ADR 0002 ([`architecture/decisions/0002-per-side-scaled-balance-storage.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0002-per-side-scaled-balance-storage.md)).
 
+A borrow that scales to zero shares would debit pool cash and transfer real tokens while recording no debt: a free borrow. At an extreme borrow index (bounded by `MAX_BORROW_INDEX_RAY`) a tiny raw amount can floor to zero scaled shares, so `accrue_borrow` rejects any positive raw amount that would mint zero scaled debt with `BorrowRoundsToZeroShares` ([`contracts/pool/src/lib.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/lib.rs)).
+
 ### Per-side storage layout
 
 Account state splits into three persistent keys so a supply-only or repay-only flow never reads or writes the unrelated side:
@@ -37,10 +39,10 @@ Account state splits into three persistent keys so a supply-only or repay-only f
 | Storage key | Holds |
 |---|---|
 | `AccountMeta(account_id)` | owner, e-mode category id, position mode |
-| `SupplyPositions(account_id)` | `Map<Address, AccountPositionRaw>` |
-| `BorrowPositions(account_id)` | `Map<Address, DebtPositionRaw>` |
+| `SupplyPositions(account_id)` | `Map<HubAssetKey, AccountPositionRaw>` |
+| `BorrowPositions(account_id)` | `Map<HubAssetKey, DebtPositionRaw>` |
 
-The asset address is the map key, the storage family identifies the side, and the account id is the key discriminant. The collateral side (`AccountPositionRaw`) stores the scaled amount plus an open-time snapshot of the asset's risk parameters (`liquidation_threshold_bps`, `liquidation_bonus_bps`, `loan_to_value_bps`). The debt side (`DebtPositionRaw`) stores only the scaled amount, reading debt-side risk parameters from live market config instead of snapshotting them. Each side map is bounded by `POSITION_LIMIT_MAX = 10`.
+The market's `HubAssetKey` (hub id plus asset address) is the map key, the storage family identifies the side, and the account id is the key discriminant. The collateral side (`AccountPositionRaw`) stores the scaled amount plus an open-time snapshot of the asset's risk parameters (`liquidation_threshold_bps`, `liquidation_bonus_bps`, `loan_to_value_bps`). The debt side (`DebtPositionRaw`) stores only the scaled amount, reading debt-side risk parameters from live market config instead of snapshotting them. Each side map is bounded by `POSITION_LIMIT_MAX = 10`.
 
 ## Interest accrues by moving one index
 
@@ -83,7 +85,7 @@ div(a, b, precision) = (a * precision + b / 2) / b
 
 Each operation differs from the exact value by at most half a unit in the target precision. Decimal rescaling between domains (`rescale_half_up`, `rescale_floor`, `rescale_ceil`) follows the same rule per direction: upscaling is exact, and downscaling rounds half-up, floor, or ceil as the call site selects.
 
-Where rounding can affect a gate, the protocol rounds against the account so slack cannot loosen a safety check ([`contracts/controller/src/helpers/math.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/helpers/math.rs)):
+Where rounding can affect a gate, the protocol rounds against the account so slack cannot loosen a safety check ([`contracts/controller/src/risk/totals.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/risk/totals.rs)):
 
 | Value | Rounding | Reason |
 |---|---|---|
@@ -91,7 +93,7 @@ Where rounding can affect a gate, the protocol rounds against the account so sla
 | Collateral value for a gate (`position_value_floor`) | floor at each step | Slack cannot inflate borrowing capacity or the HF numerator |
 | Debt value for a gate (`position_value_ceil`) | ceil at each step | Slack cannot understate what is owed |
 | Liquidation-threshold weighting (`weighted_collateral`) | floor | The HF numerator cannot gain from weighting rounding |
-| Health factor (numerator / debt) | floor (`div_floor`) | HF cannot round upward across the `1.0` boundary |
+| Health factor (weighted collateral / debt) | floor, saturating (`div_floor_saturating`) | HF cannot round upward across the `1.0` boundary; a real but unrepresentable ratio (tiny debt against outsized collateral) saturates to the same `i128::MAX` sentinel as the no-debt case instead of reverting a healthy borrow |
 
 Token-boundary conversions pick direction by who benefits. User-credit legs floor (`rescale_floor`, `to_asset_floor`), and user-debit legs ceil (`rescale_ceil`, `to_asset_ceil`). A liquidation's debt close amount uses a ceiling conversion so a borrower's full debt is never understated.
 

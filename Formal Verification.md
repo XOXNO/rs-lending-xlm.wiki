@@ -21,11 +21,9 @@ certora/
 │   ├── confs/
 │   └── spec/        # README.txt — domain invariant + conf map
 ├── shared/          # cross-contract summaries
-├── scripts/         # run-all.sh wrapper
-├── profiles.json    # sanity | fast | core | critical | heavy | all
-├── run_profile.py
-├── check_orphans.py
-└── check_invariant_coverage.py
+├── scripts/         # run_profile.py, run-all.sh, check_orphans.py, check_invariant_coverage.py
+├── profiles.json    # sanity | fast | core | critical | heavy | manual | all
+└── compile_all.sh
 ```
 
 Each layer carries one proof domain:
@@ -34,7 +32,9 @@ Each layer carries one proof domain:
 | --- | --- | --- |
 | `common` | `common.wasm` | Fixed-point math (`math`) and the interest-rate model (`rates`). |
 | `pool` | `pool.wasm` | Pool accounting integrity, additivity, and summary-contract proofs. |
-| `controller` | `controller.wasm` | Solvency, liquidation, oracle composition and tolerance, strategy, e-mode, health, market guards, flash loan, controller-pool consistency. |
+| `controller` | `controller.wasm` | Solvency, liquidation, oracle composition and tolerance, strategy, health, market guards, spoke accounting, flash loan, controller-pool consistency. |
+
+Health rules (`certora/controller/spec/health_rules.rs`) use a ghost variable to track whether a solvency gate ran, and skolemize the reserve being checked so a rule can existentially quantify over "some position the account holds" instead of enumerating every asset. `health.conf` is in the reliable cloud tier below, so this pattern is cheap enough to run routinely.
 
 ### Production boundary
 
@@ -80,17 +80,17 @@ These run `cargo check` and the alignment scripts. They do not invoke the SMT pr
 ### Hosted prover profiles
 
 ```bash
-./certora/run_profile.py --list
+./certora/scripts/run_profile.py --list
 ./certora/scripts/run-all.sh sanity
-./certora/run_profile.py fast
-./certora/run_profile.py core
-./certora/run_profile.py critical
-./certora/run_profile.py heavy
+./certora/scripts/run_profile.py fast
+./certora/scripts/run_profile.py core
+./certora/scripts/run_profile.py critical
+./certora/scripts/run_profile.py heavy
 ```
 
 | Profile | Purpose |
 | --- | --- |
-| `sanity` | Reachability and non-vacuity smoke. 16 reachability rules. CI runs this on pull requests. |
+| `sanity` | Reachability and non-vacuity smoke. 14 reachability rules. CI runs this on manual dispatch. |
 | `fast` | Stable subset: math, rates, pool integrity, light controller safety. |
 | `core` | Audit set: summaries, solvency, liquidation, strategy, boundary, consistency. |
 | `critical` | Highest-signal accounting and safety proofs. |
@@ -101,12 +101,12 @@ These run `cargo check` and the alignment scripts. They do not invoke the SMT pr
 Extra prover flags pass through after `--`:
 
 ```bash
-./certora/run_profile.py fast -- --rule borrow_respects_reserves
+./certora/scripts/run_profile.py fast -- --rule hf_safe_after_borrow
 ```
 
 ### CI
 
-[`.github/workflows/certora-verification.yml`](https://github.com/XOXNO/rs-lending-xlm/blob/main/.github/workflows/certora-verification.yml) runs the `sanity` profile (16 reachability rules) on pull requests. It requires the `CERTORAKEY` repository secret.
+[`.github/workflows/certora-verification.yml`](https://github.com/XOXNO/rs-lending-xlm/blob/main/.github/workflows/certora-verification.yml) runs the `sanity` profile (14 reachability rules, one per matrix job) on `workflow_dispatch`. PR confidence comes from the separate `ci.yml` and `fuzz.yml` workflows; this one runs on demand and requires the `CERTORAKEY` repository secret.
 
 ## Cloud readiness tiers
 
@@ -114,18 +114,18 @@ Config syntax for all confs is valid (orphan and coverage checks pass). Runtime 
 
 | Tier | Confs | Expectation |
 | --- | --- | --- |
-| **A — reliable** | `common/math`, `flash_loan`, `health`, `indexes`, `positions`, `oracle`, `oracle-compose`, `tolerance-math`, `liquidation-light` | Usually complete within 30–60 min. |
-| **B — may timeout** | `common/rates`, `math`, `interest`, `emode`, `liquidation`, `strategy`, `market-guard`, `controller-pool-consistency-light`, `pool/integrity`, `summary-contract`, `additivity` | Run individually; 1–2 h jobs. |
-| **C — heavy / often stuck** | `solvency-*` and `boundary-*` split bundles, all six `*-heavy.conf`, `no-collateral-no-debt` | Use `--rule <one>` per invocation; expect multi-hour runs. |
+| **A — reliable** | `common/math`, `flash_loan`, `health`, `indexes`, `positions`, `oracle`, `tolerance-math`, `liquidation-light` | Usually complete within 30–60 min. |
+| **B — may timeout** | `common/rates`, `math`, `interest`, `spoke`, `liquidation`, `strategy`, `market-guard`, `controller-pool-consistency-light`, `pool/integrity`, `summary-contract`, `additivity` | Run individually; 1–2 h jobs. |
+| **C — heavy / often stuck** | `solvency-*` and `boundary-*` split bundles, the confs in the `heavy` profile, `no-collateral-no-debt` | Use `--rule <one>` per invocation; expect multi-hour runs. |
 
 For Tier B and C, submit one rule per job:
 
 ```bash
-certoraSorobanProver solvency-borrow.conf --rule borrow_respects_reserves
+certoraSorobanProver solvency-borrow.conf --rule ltv_borrow_bound_enforced
 certoraSorobanProver boundary-math.conf   --rule mul_at_max_i128
 ```
 
-Run the `sanity` rules (16 reachability checks) before `fast` or `core`.
+Run the `sanity` rules (14 reachability checks) before `fast` or `core`.
 
 ## Config policy
 
@@ -142,7 +142,7 @@ Rules that run full position, strategy, or solvency paths can hit the `global_ti
 
 - `-maxCommandCount` ≥ `2000000` on every state and oracle conf. The prover default of `1000000` sits below what a single position-mutation sanity rule expands to. Pure fixed-point math confs (`common/math`, `controller/math`, `tolerance-math`) stay lower.
 - `-splitParallel true` on every conf with `global_timeout: 7200`.
-- Eager splitting (`-smt_initialSplitDepth 5 -depth 15`) on confs observed to hard-stop or run long: `health`, `market-guard`, `strategy`, `solvency-roundtrip`, `emode`, `interest`, `liquidation`, `liquidation-light`, `health-gated`.
+- Eager splitting (`-smt_initialSplitDepth 5 -depth 15`) on confs observed to hard-stop or run long: `health`, `market-guard`, `strategy`, `solvency-roundtrip`, `spoke`, `interest`, `liquidation`, `liquidation-light`, `health-gated`.
 
 The escape hatch matches the lever the Certora and Blend pool confs use on their hardest status rules:
 
@@ -160,17 +160,23 @@ If a conf still hard-stops, run it one rule at a time and summarize the nonlinea
 
 ## Launch acceptance criteria
 
-The verification matrix in [`SCF_BUILD_ARCHITECTURE.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md) §16 pins the prover evidence required before public unpause.
+[`SCF_BUILD_ARCHITECTURE.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md) §14 (Verification Surface) lists the baseline local evidence and the Certora coverage expected before mainnet launch. ADR 0009 gates public unpause on this matrix running against the target commit with results recorded, alongside the rest of the launch checklist: audit findings closed or accepted, 14 consecutive testnet days without unresolved P0/P1 incidents, governance ownership of the controller and pool, the mainnet timelock delay set, proposer/executor/canceller roles assigned, monitoring live, and a testnet pause drill.
 
-| Evidence | Pass condition | Launch requirement |
-| --- | --- | --- |
-| Per-crate `cargo check --features certora` (common, pool, controller) | All `certora` feature builds pass. | Before proof submission. |
-| `./certora/run_profile.py sanity` | Completes without failed rules. | Before public unpause. |
-| `./certora/run_profile.py fast` | Completes without failed rules. | Before public unpause. |
-| `./certora/run_profile.py critical` | Completes without failed rules or documented launch-blocking counterexamples. | Before public unpause. |
-| `./certora/run_profile.py manual` | Completes, or any timeout or deferred rule is documented with risk acceptance and launch impact. | Before cap increase beyond launch caps. |
+Baseline local evidence (§14):
 
-A failed rule blocks the gate. A deferred or timed-out rule blocks it too, unless a written risk acceptance and launch-impact analysis covers it.
+| Command | Scope |
+| --- | --- |
+| `cargo fmt --check` | Workspace formatting |
+| `cargo test --workspace` | Workspace unit tests |
+| `make test` | Soroban integration harness |
+| `make test-pool` | Pool unit tests |
+| `cargo check -p common --features certora` | Certora common harness |
+| `cargo check -p pool --features certora --no-default-features` | Certora pool harness |
+| `cargo check -p controller --features certora --no-default-features` | Certora controller harness |
+| `cargo test --manifest-path services/keeper/Cargo.toml` | Keeper workspace tests |
+| `cargo check --manifest-path tests/fuzz/Cargo.toml --bin pool_native` | Fuzz harness build gate |
+
+Certora coverage expected before launch: math, pool accounting, controller risk, oracle rules, liquidation, flash loan, and strategy/controller-pool-consistency profiles, plus fuzz builds and replay logs, coverage reports for controller and pool critical paths, and static-analysis reports (Scout and other release-gating checks). A check counts as passed only if it ran against the current tree and its output was reviewed.
 
 ## Learning resources
 

@@ -4,7 +4,7 @@ This page describes the test layers that guard XOXNO Lending and the workspace c
 
 The protocol is pre-audit, so each change has to preserve invariants and carry verification evidence. The suite runs in layers: pure-math fuzzing at the bottom, contract-level unit and property tests in the middle, and live-testnet end-to-end exercises at the top. [[Formal Verification]] with Certora runs as a separate track.
 
-Sources: [`CONTRIBUTING.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/CONTRIBUTING.md), [`tests/test-harness/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/test-harness/README.md), [`tests/fuzz/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/fuzz/README.md), [`tests/integration/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/integration/README.md), and [`SCF_BUILD_ARCHITECTURE.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md) §16.
+Sources: [`CONTRIBUTING.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/CONTRIBUTING.md), [`tests/test-harness/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/test-harness/README.md), [`tests/fuzz/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/fuzz/README.md), [`tests/integration/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/integration/README.md), [`SCF_BUILD_ARCHITECTURE.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md) §14, and [ADR 0009](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0009-mainnet-launch-hardening-and-operational-control.md).
 
 ## The layers at a glance
 
@@ -16,6 +16,8 @@ Sources: [`CONTRIBUTING.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/C
 | Property tests (proptest) | `tests/test-harness/tests/fuzz/` | Randomized contract scenarios asserting named invariants over full controller and pool WASM. |
 | Unit and integration | `tests/test-harness/` (library `src/`, scenarios `tests/`) | In-process Soroban scenarios: positions, oracle, pool math, strategies, governance, meta. |
 | Live e2e | `tests/integration/` | Real Stellar testnet exercise via the `stellar` CLI, friendbot, and the XOXNO aggregator. |
+| Mutation testing | `contracts/`, `common/` (via `cargo-mutants`) | Checks that tests actually fail when production code is mutated. |
+| Coverage | `common/`, `contracts/`, `tests/test-harness/` (via `cargo-llvm-cov`) | Line coverage across controller, pool, and harness tests. |
 | Miri | `common/src/math/fp_core.rs` tests | Undefined-behavior checks for pure `i128` fixed-point helpers. |
 | Formal verification | `certora/` | SMT proofs of solvency, liquidation, oracle, and accounting invariants. See [[Formal Verification]]. |
 
@@ -47,7 +49,7 @@ Scenarios group into one Cargo test binary per domain (`tests/<domain>/main.rs`)
 | `fuzz` | Proptest properties (see below). |
 | `meta` | Footprint, budget breakdown, chaos and stress sims, invariants, reentrancy, TTL. |
 
-Liquidation alone splits across six modules by role: happy-path smoke, input-validation coverage, quantitative math invariants, boundary behavior, mixed-decimal pairs, and the e-mode combo. That split tracks the implementation complexity the architecture reference flags.
+Liquidation alone splits across seven modules by role: happy-path smoke, input-validation coverage, quantitative math invariants, boundary behavior, mixed-decimal pairs, the e-mode combo, and anti-ratchet bonus regression (partial liquidations can't extract more collateral per unit of debt repaid than a single liquidation would). That split tracks the implementation complexity the architecture reference flags.
 
 Tests follow `test_<entry>_<condition>_<expected>` naming, such as `test_supply_rejects_zero`. Expected failures use `try_*` helpers with `assert_contract_error`.
 
@@ -74,7 +76,6 @@ Property tests live in `tests/test-harness/tests/fuzz/`. Each names an invariant
 | --- | --- |
 | `prop_accounting_conservation` | Solvency inequality, supply/borrow/revenue conservation (±4 units), non-negative reserves, monotonic supply and borrow indexes after random op sequences. |
 | `prop_owner_only_endpoints_reject_unauthed` | Privileged controller endpoints reject calls with no mocked auth. |
-| `prop_wrong_role_rejected` | A caller holding one role cannot invoke endpoints gated on another. |
 | `prop_governance_endpoints_reject_unauthed` | Every governance entrypoint rejects unauthed calls: the timelock `propose_*` proposers and the governance-self meta-admin. |
 | `prop_strategy_under_budget` | `multiply` either succeeds with live HF, fails cleanly, or panics only with budget-related messages. |
 | `prop_multiply_leverage_hf_safe` | Successful multiply: HF ≥ 1 WAD, zero router allowance, flash guard cleared; failed multiply leaves no dangling account. |
@@ -104,6 +105,18 @@ make miri-common                # UB checks for pure fixed-point math
 `make fuzz` runs the cheap function targets (`fp_math`, `rates_and_index`, `fp_ops`). `make fuzz-contract` runs the protocol-flow targets (`flow_e2e`, `flow_strategy`, `pool_native`). Flow seeds are valid fixed-width operation streams, and you minimize a crash with `cargo fuzz tmin` before keeping it as evidence. Coverage replays the existing corpus through instrumented targets and filters out harness, dependency, and stdlib code, so reports focus on `common/`, `controller/`, and native `pool/` source. The corpus, artifacts, and coverage output stay local and git-ignored.
 
 [`.github/workflows/fuzz.yml`](https://github.com/XOXNO/rs-lending-xlm/blob/main/.github/workflows/fuzz.yml) runs a short PR smoke (function fuzzing plus property tests), longer nightly and manual campaigns (function, protocol-flow, and property), and Miri on the fixed-point math subset. It uploads artifacts and regression files on failure.
+
+## Mutation testing and coverage
+
+`cargo-mutants` checks that a test actually fails when production code is mutated — a passing suite over unmutated code isn't proof the tests assert anything. `make mutants` runs the broad sweep over `common/` and the controller's `helpers/` module. Scoped targets keep a single run under about 10 minutes: `make mutants-math`, `make mutants-rates`, `make mutants-pool`, `make mutants-pool-interest`, `make mutants-oracle-policy`, `make mutants-controller-positions`, `make mutants-controller-strategies`, `make mutants-common`. Install with `cargo install cargo-mutants --locked`; workspace-wide excludes live in `.cargo/mutants.toml`, output lands in `mutants.out/` (git-ignored).
+
+```bash
+make mutants                    # common/ + controller/src/helpers/
+make mutants-pool                # pool crate
+MUTANTS_JOBS=8 make mutants-common
+```
+
+`make coverage` (alias for `make coverage-merged`) runs `common`, `pool`, `controller`, and `test-harness` tests under `cargo-llvm-cov` and writes an lcov file plus a markdown summary to `target/coverage/`. `make coverage-controller` and `make coverage-pool` scope to one contract.
 
 ## Live testnet integration harness
 
@@ -147,7 +160,7 @@ Protocol-sensitive changes also include verification output:
 
 ```bash
 ./certora/compile_all.sh
-./certora/run_profile.py fast
+./certora/scripts/run_profile.py fast
 make fuzz FUZZ_TIME=30
 make proptest PROPTEST_CASES=256
 ```
@@ -156,25 +169,21 @@ make proptest PROPTEST_CASES=256
 
 You can mirror CI locally with [nektos/act](https://github.com/nektos/act) through `.github/scripts/act-local.sh` or `make act-ci`.
 
-## Launch acceptance matrix
+## Launch gates
 
-[`SCF_BUILD_ARCHITECTURE.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md) §16 pins the test evidence required before public unpause.
+[ADR 0009](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0009-mainnet-launch-hardening-and-operational-control.md) sets the conditions for public mainnet unpause. The baseline verification evidence is the command list in [`SCF_BUILD_ARCHITECTURE.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md#14-verification-surface) §14: `cargo fmt --check`, `cargo test --workspace`, `make test`, `make test-pool`, the Certora `--features certora` harness checks, keeper tests, and the fuzz build gate. On top of that, launch requires full Certora profiles, fuzz replay logs, coverage reports, and static-analysis reports, all run against the target commit with the output reviewed.
 
-| Evidence | Pass condition | Launch requirement |
-| --- | --- | --- |
-| `cargo test --workspace` | No test failures on the target commit. | Before public unpause. |
-| `make test` | All `tests/test-harness` tests pass with `--test-threads=1`. | Before public unpause. |
-| `make test-pool` | Pool accounting tests pass without ignored failure. | Before public unpause. |
-| `make clippy` | Clippy completes with warnings denied. | Before public unpause. |
-| `make proptest PROPTEST_CASES=10000` | All property tests pass at 10,000 cases. | Before public unpause. |
-| `make fuzz FUZZ_TIME=300` | Each function target completes 300 s with no crash or new corpus failure. | Before public unpause. |
-| `make fuzz-contract FUZZ_TIME=300` | Each flow target completes 300 s with no crash or invariant failure. | Before public unpause. |
-| Certora `sanity` / `fast` / `critical` profiles | Complete without failed rules. | Before public unpause. |
-| External audit closure | Findings fixed, accepted with rationale, or deferred with a written decision. | Before public unpause. |
-| Testnet soak | 14 consecutive days, no unresolved P0/P1, no accounting drift, no stale TTL windows, no oracle config drift. | Before public unpause. |
-| Pause drill | Testnet pause rejects mutations, views stay usable, unpause restores operation. | Before public unpause. |
+On top of that evidence, before public unpause:
 
-Any failed command, unresolved P0/P1 incident, unexplained accounting drift, or launch-blocking audit finding holds public unpause until it is resolved or deferred with documented risk acceptance.
+- External audit findings are closed, accepted with rationale, or deferred with a written decision.
+- Testnet runs 14 consecutive days with no unresolved P0/P1 incidents, unexplained accounting drift, stale TTL windows, or oracle configuration drift.
+- Governance owns the controller, and the mainnet timelock delay is at least `TIMELOCK_MIN_DELAY_LEDGERS` (34,560 ledgers, 48h).
+- Governance `PROPOSER`, `EXECUTOR`, and `CANCELLER` duties are assigned; delegated `EXECUTOR` and `CANCELLER` can't be the same address.
+- Monitoring covers market caps, reserves, oracle freshness and deviation, health-factor distribution, liquidatable accounts, bad-debt events, index freshness, TTL windows, timelock operations, privileged calls, and revenue claims.
+- A testnet pause drill confirms pause blocks gated mutations, views stay usable, and unpause restores operation.
+- Keeper configuration enumerates every launched `HubAssetKey`.
+
+Any unresolved P0/P1 incident, unexplained accounting drift, or launch-blocking audit finding holds public unpause until it's resolved or deferred with documented risk acceptance.
 
 ## See also
 

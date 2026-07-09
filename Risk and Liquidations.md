@@ -1,12 +1,12 @@
 # Risk and Liquidations
 
-How XOXNO Lending decides an account is solvent, what gates new borrowing, how e-mode changes those gates, and how liquidation and bad-debt socialization work.
+How XOXNO Lending decides an account is solvent, what gates new borrowing, how spokes change those gates, and how liquidation and bad-debt socialization work.
 
-All risk math computes in USD WAD. Prices come from the controller's oracle layer, and the active oracle policy (strict for risk-increasing actions and liquidation, looser for risk-decreasing ones) decides which price defenses apply. See [[Oracle System]] for price resolution and [[Accounting and Numeric Domains]] for the numeric model and rounding directions.
+All risk math computes in USD WAD. Prices come from the controller's oracle layer, which resolves every priced read through one strict, fail-closed path — there is no separate "liquidation" or "risk-increasing" leniency tier. See [[Oracle System]] for price resolution and [[Accounting and Numeric Domains]] for the numeric model and rounding directions.
 
 ## Health factor
 
-The health factor (HF) is liquidation-threshold-weighted collateral divided by total borrow value, in WAD ([`contracts/controller/src/helpers/math.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/helpers/math.rs)):
+The health factor (HF) is liquidation-threshold-weighted collateral divided by total borrow value, in WAD ([`contracts/controller/src/risk/totals.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/risk/totals.rs)):
 
 ```text
 weighted_collateral = sum(collateral_value * liquidation_threshold_bps / BPS)
@@ -17,8 +17,9 @@ HF                  = weighted_collateral / total_borrow
 - `HF >= 1.0 WAD` with debt present: the account is solvent.
 - `HF < 1.0 WAD` with debt present: the account is liquidatable.
 - No debt: `HF = i128::MAX`, treated as infinite.
+- A tiny debt against large collateral can produce a ratio too large for `i128`. The division saturates to `i128::MAX` instead of reverting, so a legitimately over-collateralized account never hard-fails a health check on the size of its own debt.
 
-The HF uses liquidation thresholds, not LTV. Collateral value is floored at each step, the threshold weighting is floored, and the final division floors (`div_floor`), so rounding slack cannot push a failing account above the `1.0` boundary.
+The HF uses liquidation thresholds, not LTV. Collateral value is floored at each step, the threshold weighting is floored, and the final division floors, so rounding slack cannot push a failing account above the `1.0` boundary.
 
 ## LTV and liquidation threshold
 
@@ -30,9 +31,13 @@ Two per-asset risk parameters gate two distinct events:
   post_borrow_total_debt <= sum(collateral_value * loan_to_value_bps / BPS)
   ```
 
+  `require_post_pool_risk_gates` checks this LTV bound and the HF bound together, in one prefetch, after the pool call that opens the debt. Both fail with `InsufficientCollateral`; a configured minimum floor beneath that fails with `MinBorrowCollateralNotMet`.
+
 - Liquidation threshold gates liquidation, through the HF above.
 
-Market configuration requires `liquidation_threshold_bps > loan_to_value_bps`, so an account that borrows to its LTV limit still sits above the liquidation boundary. The gap between LTV and threshold is the safety buffer. Using the liquidation threshold for borrow admission would admit too much debt.
+Configuration requires `liquidation_threshold_bps > loan_to_value_bps`, so an account that borrows to its LTV limit still sits above the liquidation boundary. The gap between LTV and threshold is the safety buffer. Using the liquidation threshold for borrow admission would admit too much debt.
+
+Separately, the pool itself rejects a borrow whose raw amount rounds down to zero scaled debt shares under the current borrow index (`BorrowRoundsToZeroShares`). Without this guard a vanishingly small borrow could debit pool cash and transfer tokens while recording no debt at all — a free borrow. The protocol's own decimal and index bounds already keep any real 1-unit borrow positive by a thin margin; the guard is defense in depth against that margin narrowing.
 
 Other config bounds enforced at listing ([`architecture/INVARIANTS.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/INVARIANTS.md), §4.1):
 
@@ -41,41 +46,55 @@ Other config bounds enforced at listing ([`architecture/INVARIANTS.md`](https://
 | `liquidation_threshold_bps <= BPS` | Threshold cannot exceed 100% |
 | `liquidation_threshold_bps * (BPS + liquidation_bonus_bps) <= BPS * BPS` | Seizure ceiling: `threshold * (1 + bonus)` stays `<= 100%` |
 | `liquidation_fees_bps <= BPS` | Protocol fee on the bonus cannot exceed 100% |
-| `DEFAULT_MIN_BORROW_COLLATERAL_USD_WAD = 5 * WAD` | Minimum LTV-weighted collateral required while debt exists |
+| `MinBorrowCollateralUsd` | Minimum LTV-weighted collateral required while debt exists (non-negative, `0` disables the floor) |
 
 The seizure ceiling is a per-asset bound, not a flat maximum bonus. The product `threshold * (1 + bonus)` must stay at or below 100%, so a liquidation cannot be configured to seize more than the position holds.
 
-## E-mode
+## Spokes: scoped risk parameters
 
-E-mode groups assets that move together, such as two stablecoins, and gives that group a higher LTV and liquidation threshold so a user can borrow more against closely correlated collateral ([`contracts/controller/src/emode.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/emode.rs)).
+A **spoke** is a named, independently configured view over the shared central pool: its own per-asset LTV, liquidation threshold, bonus, protocol fee, supply/borrow caps, pause/freeze flags, optional oracle override, and liquidation curve (below). An account belongs to exactly one spoke (`AccountMeta.spoke_id`), and every risk parameter used to price its positions comes from that spoke's listing of the asset, not from a single global market config ([`contracts/controller/src/spoke/`](https://github.com/XOXNO/rs-lending-xlm/tree/main/contracts/controller/src/spoke), [`contracts/controller/src/config/spoke.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/config/spoke.rs)).
 
-- Normal borrowing uses each asset's base market config.
-- E-mode borrowing applies the account's active category overrides (`apply_e_mode_to_asset_config`). The category's `loan_to_value`, `liquidation_threshold`, and `liquidation_bonus` replace the asset's base values, and the category's per-asset `is_collateralizable` and `is_borrowable` flags restrict which assets pair together.
+This is the successor to what earlier versions of the protocol called e-mode: instead of a single opt-in category that boosts LTV for correlated assets, every account already sits in a spoke, and any spoke can list an asset with tighter or looser risk parameters than another. A "high-LTV stablecoin" grouping is a spoke that lists only stablecoins with a higher LTV; a conservative spoke can list volatile assets with a lower one.
 
-E-mode is category-based. `EModeCategory(id)` stores `{ loan_to_value_bps, liquidation_threshold_bps, liquidation_bonus_bps, is_deprecated, assets: Map<Address, EModeAssetConfig> }`, and each market keeps a reverse membership list in `AssetConfig.e_mode_categories: Vec<u32>`. An account opts in by setting `e_mode_category_id` on its `AccountMeta`; id `0` means no e-mode.
+- `governance.propose_add_spoke` → `create_hub` / `add_spoke` create a hub (an isolated-liquidity domain gating which `(hub, asset)` markets exist) and a spoke within it. `add_spoke` stamps the spoke with default liquidation-curve values so storage always carries effective parameters.
+- `add_asset_to_spoke` / `edit_asset_in_spoke` (input: `SpokeAssetArgs`) list or update an asset's `SpokeAssetConfig` for one spoke: `is_collateralizable`, `is_borrowable`, `paused`, `frozen`, `loan_to_value`, `liquidation_threshold`, `liquidation_bonus`, `liquidation_fees`, `supply_cap`, `borrow_cap`, and an optional per-spoke `oracle_override`. `paused` blocks every action (supply, borrow, withdraw, repay) on that spoke-asset; `frozen` blocks new entries only, so existing positions can still exit.
+- `remove_asset_from_spoke` delists one asset from one spoke. `remove_spoke` deprecates the whole spoke (`SpokeConfig.is_deprecated`): new activity is blocked (`SpokeDeprecated`), but existing positions in that spoke keep pricing and can still be closed.
 
-`remove_e_mode_category` flags a category deprecated, clears its asset map, and removes the id from each member market. A deprecated category stays readable so existing positions can still price and exit, but new activity is blocked and refresh paths fall back to the position's stored risk params.
+Every governance-scheduled spoke edit re-validates `liquidation_threshold_bps > loan_to_value_bps` and the seizure ceiling at execute time, not just at propose time, so a stale or bypassed proposal can't slip an unsafe config into storage.
 
 ## Liquidation flow
 
-`liquidate(liquidator, account_id, debt_payments)` is open to any liquidator beyond authorizing their own debt spend ([`contracts/controller/src/positions/liquidation.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation.rs)). The pipeline runs auth, aggregate, cache, validate, plan, repay, seize, post-check, persist, emit.
+`liquidate(liquidator, account_id, debt_payments)` is open to any liquidator beyond authorizing their own debt spend ([`contracts/controller/src/positions/liquidation/mod.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation/mod.rs)). The pipeline runs auth, aggregate, cache, validate, plan, repay, seize, post-check, persist, emit.
 
 1. Authorization and guards. The call requires `liquidator.require_auth()` and reverts if a flash loan is in progress. The liquidator cannot be the account owner.
-2. Strict pricing. Prices resolve under `OraclePolicy::Liquidation`, which denies stale sources, unsafe deviation, and TWAP loosening. Outside the last tolerance band, seizure at a single-source price reverts with `UnsafePriceNotAllowed`.
-3. HF gate. Liquidation proceeds only when `HF < 1.0 WAD`. A debt-free account or an account at or above `1.0` reverts with `HealthFactorTooHigh`.
+2. Pricing. Every price read goes through the protocol's one fail-closed resolution path: a missing, stale, or unreadable source reverts, and a price outside the tolerance band reverts with `UnsafePriceNotAllowed`. There is no permissive fallback for liquidation or for any other priced flow — permissiveness only exists as a flow choosing not to price at all (`repay` never needs a price to reduce debt).
+3. HF gate. A debt-free account reverts immediately with `HealthFactorTooHigh`, skipping pricing entirely. Otherwise liquidation proceeds only when `HF < 1.0 WAD`; an account at or above `1.0` reverts the same way.
 4. Plan repayment. The liquidator's aggregated payments are capped at each position's actual debt (computed with a ceiling close-amount), and any excess is refunded. Seizure math uses the normalized `repay_usd`, not the raw payment.
-5. Repay and seize. Repaid debt transfers from the liquidator into the central pool, which burns the matching scaled debt. Collateral is seized to the liquidator with bonus, and the protocol fee on the bonus routes to `revenue_ray`.
+5. Repay and seize. Repaid debt transfers from the liquidator into the central pool and settles in one batched pool call, which burns the matching scaled debt. Collateral seizes to the liquidator in one batched pool call, with bonus; the protocol fee on the bonus is credited to the pool's protocol-revenue accrual.
 6. Post-check. The controller re-aggregates totals. If the account is now socializable bad debt it runs cleanup; otherwise it persists both account sides.
 
-### Repayment target, bonus, and bounds
+Liquidation deliberately bypasses the spoke's `paused` flag — pausing an asset for an incident must not also block the liquidations that keep the market solvent. Ordinary `withdraw` and `repay` honor `paused` (a `frozen` asset still allows both).
 
-`estimate_liquidation_amount` ([`contracts/controller/src/positions/liquidation_math.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation_math.rs)) chooses how much debt to repay and at what bonus, in three tiers:
+### Liquidation curve: repayment target and bonus (ADR 0012)
 
-1. A `1.02 WAD` HF target. The bonus interpolates linearly from the account's base bonus toward its max as HF falls below the target. The tier is accepted when the post-liquidation HF reaches `1.0`.
-2. A `1.01 WAD` HF fallback when the first target cannot restore solvency.
-3. A max-collateral fallback for accounts that no target restores. This repays up to the collateral-bounded maximum at the base bonus, gated so it cannot make account health worse (`new_hf < snap.hf`).
+Each spoke carries a three-parameter liquidation curve, stamped with defaults at spoke creation and tunable per spoke through the timelocked `set_spoke_liquidation_curve` ([`contracts/controller/src/positions/liquidation/math.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation/math.rs), [ADR 0012](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0012-per-spoke-liquidation-curve.md)):
 
-Bonus bounds are per account. The base bonus is the collateral-value-weighted average of each position's configured bonus. The max bonus is the largest bonus that keeps `effective_threshold * (1 + bonus) <= 1` (`max_bonus_for_threshold`). Base is clamped to max so the interpolation range stays non-negative.
+| Parameter | Meaning | Default |
+|---|---|---|
+| `liquidation_target_hf_wad` | HF a liquidation aims to restore | `1.02 WAD` |
+| `hf_for_max_bonus_wad` | HF at or below which the max bonus applies | `target / 2` (`0.51 WAD`) |
+| `liquidation_bonus_factor_bps` | Scales the bonus increment between base and max | `10_000` (1.0x — reproduces flat-bonus behavior) |
+
+The bonus interpolates linearly from the account's base bonus toward its max as HF falls from the target toward `hf_for_max_bonus_wad`: `scale = (target - hf) / (target - hf_for_max_bonus)`, clamped to `[0, 1]`, and the bonus increment (`max - base`) is scaled by `scale` and then by `bonus_factor`. Default parameters reproduce the pre-curve flat-bonus behavior byte for byte; tightening the curve makes a barely-underwater account pay less bonus and a deeply-underwater one pay more, which is the incentive a liquidator needs exactly when bad debt risk is highest.
+
+`estimate_liquidation_amount` prices the repayment in up to three tiers:
+
+1. **Primary** — repay toward the curve's target HF. Accepted only if it fully restores `HF >= 1.0`.
+2. **Deep-insolvency check** — if the primary tier can't restore solvency, the protocol first checks whether the largest possible seizure (the base tier below) still leaves the account underwater but strictly healthier than before. If so, that seizure applies immediately: a partial target can't do any better when even a full-collateral seizure won't fix the account.
+3. **Fallback** — otherwise, retry toward a lower target (`target - 0.01 WAD`) without requiring full restoration.
+4. **Base (max-collateral)** — the last resort: the largest repayment the account's collateral supports at the base bonus, capped at total debt.
+
+Bonus bounds are per account. The base bonus is the collateral-value-weighted average of each position's configured bonus. The max bonus is the largest bonus that keeps `effective_threshold * (1 + bonus) <= 1` (`max_bonus_for_threshold`), where `effective_threshold` is the account's weighted-collateral-to-collateral proportion. Base is clamped to max so the interpolation range stays non-negative.
 
 Total seizure is `repay_usd * (1 + bonus)`, distributed across the account's collateral pro-rata by USD value, then converted to each asset's native units. Each asset's seizure is capped at the position's actual balance. The base side floor-divides so the bonus side absorbs rounding before the protocol fee applies, and `protocol_fee <= seized_amount` holds. A full-position seizure uses the pool's half-up conversion to match the pool's full-close rounding and avoid a sub-unit residue that would trip the dust gate; partial seizures floor.
 
@@ -89,9 +108,9 @@ Trigger (`is_socializable_bad_debt`): after liquidation, an account is socializa
 debt > collateral  AND  collateral_usd_wad <= BAD_DEBT_USD_THRESHOLD (5 USD WAD)
 ```
 
-When triggered, `execute_bad_debt_cleanup` seizes both sides of the account, each `Deposit` and each `Borrow` position, through `pool.seize_position(asset, side, position)`. It emits `CleanBadDebtEvent { account_id, total_borrow_usd_wad, total_collateral_usd_wad }` and removes the account.
+When triggered, `execute_bad_debt_cleanup` ([`contracts/controller/src/positions/liquidation/bad_debt.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation/bad_debt.rs)) collects every supply (`Deposit`) and debt (`Borrow`) position into one batch and seizes it all in a single cross-contract call to the pool. It emits `CleanBadDebtEvent { account_id, total_borrow_usd_wad, total_collateral_usd_wad }` and removes the account.
 
-Only the `Borrow`-side seizure moves the index. A `Deposit` seizure adds the scaled amount to pool revenue with no index motion. A `Borrow` seizure unscales the debt and calls `apply_bad_debt_to_supply_index` ([`contracts/pool/src/interest.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/interest.rs)):
+Only the `Borrow`-side seizures move the index. A `Deposit` seizure adds the scaled amount to pool revenue with no index motion. A `Borrow` seizure unscales the debt and calls `apply_bad_debt_to_supply_index` ([`contracts/pool/src/interest.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/interest.rs)):
 
 ```text
 total_supplied_value = supplied * supply_index
@@ -104,16 +123,18 @@ The final write floors at `SUPPLY_INDEX_FLOOR_RAW` (`= WAD`, i.e. `10^18` raw RA
 
 A severe single-step index drop has no dedicated on-chain event, and the pool does not self-pause. Operators detect it from the emitted market-state snapshot and can pause manually.
 
-`clean_bad_debt(account_id)` is a `when_not_paused`, `KEEPER`-only standalone path that also requires no flash loan in progress. It applies bad-debt state outside a liquidation event and reverts with `CannotCleanBadDebt` when the account is not socializable.
+`clean_bad_debt(caller, account_id)` is a **permissionless** standalone path that requires no flash loan in progress; `caller.require_auth()` only records who submitted it, and the call is deliberately not gated by the pause guard, so stranded bad debt can be crystallized even while a market is paused. It reverts with `DebtPositionNotFound` if the account carries no debt, and `CannotCleanBadDebt` if the account isn't actually socializable — a caller can only apply an already-realized loss, never manufacture one. Keepers are the expected callers but hold no privileged role on this entrypoint.
 
 ```text
 HF < 1.0 WAD? -- no --> revert HealthFactorTooHigh
    | yes
-   +-> try 1.02 HF target --works-----+
-   |       | does not work            |
-   +-> try 1.01 HF target --works---->+--> repay debt
-   |       | does not work            |
-   +-> max-collateral fallback ------>+
+   +-> try primary tier (target HF, full restore) --works-----+
+   |       | does not work                                    |
+   +-> deep-insolvency check (max seizure still helps?) ------>+--> repay debt
+   |       | no                                                |
+   +-> try fallback tier (target - 0.01 WAD) --works---------->+
+   |       | does not work                                     |
+   +-> base tier (max collateral, last resort) ----------------+
                                       |
                                       v
                 seize collateral + bonus -> protocol fee on bonus
@@ -129,4 +150,3 @@ HF < 1.0 WAD? -- no --> revert HealthFactorTooHigh
 - [[Oracle System]]
 - [[Controller]]
 - [[Protocol Invariants]]
-

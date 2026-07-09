@@ -12,7 +12,7 @@ Report vulnerabilities to `security@xoxno.com`, never through public issues or p
 | --- | --- | --- |
 | Rust | `1.95` | Pinned in [`rust-toolchain.toml`](https://github.com/XOXNO/rs-lending-xlm/blob/main/rust-toolchain.toml). `rustup` reads it inside the repo and installs the `rustfmt`, `clippy`, `rust-src`, and `rust-analyzer` components. |
 | WASM target | `wasm32v1-none` | The target the deployable contracts compile to. Declared in `rust-toolchain.toml` and installed with the pinned toolchain. |
-| Stellar CLI | `26.1.0` | Soroban contract support, used by `make build`, `make optimize`, and the deployment targets. The version matches the pinned `soroban-sdk` (`=26.1.0`). |
+| Stellar CLI | `27.0.0` | Soroban contract support, used by `make build`, `make optimize`, and the deployment targets. Run `make install-stellar-cli` to install the exact version CI uses. |
 
 Optional tools cover specific verification layers:
 
@@ -38,7 +38,7 @@ make build
 
 ## Run the verification bar
 
-Run the checks that match your change before you request review. These commands are the ones the repository defines.
+Run the checks that match your change before you request review.
 
 Run the baseline on every change:
 
@@ -56,7 +56,7 @@ Changes to accounting, authorization, oracle, liquidation, flash-loan, or risk l
 
 ```bash
 ./certora/compile_all.sh
-./certora/run_profile.py fast
+./certora/scripts/run_profile.py fast
 make fuzz FUZZ_TIME=30
 make proptest PROPTEST_CASES=256
 ```
@@ -66,7 +66,7 @@ make proptest PROPTEST_CASES=256
 To run the GitHub workflows in Docker with [nektos/act](https://github.com/nektos/act):
 
 ```bash
-.github/scripts/act-local.sh ci          # ci.yml build-and-test job
+.github/scripts/act-local.sh ci          # tests.yml build-and-test job (aliased as "ci")
 .github/scripts/act-local.sh ci --full   # + security-scan (slow)
 make act-ci-dryrun                        # Makefile shortcut, dry run
 make act-ci                               # Makefile shortcut
@@ -78,28 +78,29 @@ The repository is a single Cargo workspace ([`Cargo.toml`](https://github.com/XO
 
 ```text
 rs-lending-xlm/
-├── common/             # Shared math, types, events, constants, and errors
+├── common/                  # Shared math, types, events, constants, and errors
 ├── contracts/
-│   ├── controller/     # Accounts, risk, oracle, liquidation, strategy logic
-│   ├── governance/     # Timelocked protocol administration
-│   ├── pool/           # Central pool accounting, indexes, revenue, flash loans
-│   ├── defindex-strategy/    # Reference DeFindex vault strategy (example)
-│   └── flash-loan-receiver/  # Reference flash-loan receiver (tests/examples)
+│   ├── controller/          # Accounts, risk, oracle, liquidation, strategy logic
+│   ├── governance/          # Timelocked protocol administration
+│   ├── pool/                # Central pool accounting, indexes, revenue, flash loans
+│   ├── aggregator/          # DEX aggregation router
+│   ├── xoxno-oracle-adapter/# Multi-signer SEP-40 price-feed adapter
+│   ├── defindex-strategy/   # Reference DeFindex vault strategy (example)
+│   └── flash-loan-receiver/ # Reference flash-loan receiver (tests/examples)
 ├── interfaces/
-│   ├── controller/     # Controller external ABI trait and client
-│   ├── governance/     # Governance external ABI trait and client
-│   └── pool/           # Cross-contract pool ABI used by the controller
-├── services/           # Off-chain keeper service (separate workspace)
-├── certora/            # Certora formal verification specs and harness
+│   ├── controller/          # Controller external ABI trait and client
+│   ├── governance/          # Governance external ABI trait and client
+│   └── pool/                # Cross-contract pool ABI used by the controller
+├── services/                # Off-chain keeper service (separate workspace)
+├── certora/                 # Certora formal verification specs and harness
 ├── tests/
-│   ├── test-harness/   # Integration and property tests
-│   └── fuzz/           # cargo-fuzz targets and corpora (separate workspace)
-├── architecture/       # Invariants, ADRs, and architecture reference material
-├── configs/            # Market, network, and deployment configuration inputs
-└── vendor/             # Pinned local dependencies used during audit work
+│   ├── test-harness/        # Integration and property tests
+│   └── fuzz/                # cargo-fuzz targets and corpora (separate workspace)
+├── architecture/            # Invariants, ADRs, and architecture reference material
+└── configs/                 # Market, network, and deployment configuration inputs
 ```
 
-Three on-chain contracts split the responsibilities. Governance owns the controller and timelocks protocol-admin changes. The controller is the single user-facing contract: accounts, oracle validation, risk, liquidations, flash loans, and strategies. One central pool holds liquidity and asset-scoped accounting for every listed market. The `interfaces/` crates carry the typed Soroban ABI traits used for cross-contract calls. See [[Architecture Overview]] for the full topology.
+Three on-chain contracts carry the core protocol responsibilities. Governance owns the controller and timelocks protocol-admin changes. The controller is the single user-facing contract: accounts, oracle validation, risk, liquidations, flash loans, and strategies. One central pool holds liquidity and asset-scoped accounting for every listed market. The aggregator and oracle-adapter contracts are supporting infrastructure: the aggregator routes strategy swaps across DEXs, and the oracle adapter aggregates multi-signer SEP-40 price feeds. The `interfaces/` crates carry the typed Soroban ABI traits used for cross-contract calls. See [[Architecture Overview]] for the full topology.
 
 Before you change accounting, authorization, oracle, liquidation, flash-loan, or risk logic, read [`architecture/INVARIANTS.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/INVARIANTS.md), summarized in [[Protocol Invariants]].
 

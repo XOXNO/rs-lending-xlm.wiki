@@ -15,7 +15,7 @@ The borrower receives funds, runs arbitrary logic in a callback, and repays befo
 
 ### Entry point and controller guards
 
-The entry point is `flash_loan(caller, asset, amount, receiver, data)` in [`contracts/controller/src/strategies/flash_loan.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/strategies/flash_loan.rs); the orchestration runs in `process_flash_loan`. Before funds move, the controller checks:
+The entry point is `flash_loan(caller, asset, amount, receiver, data)` in [`contracts/controller/src/strategies/flash_loan.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/strategies/flash_loan.rs); `asset` is a `HubAssetKey` (`hub_id` plus token address), since a token can be listed under more than one hub. The orchestration runs in `process_flash_loan`. Before funds move, the controller checks:
 
 | Guard | Effect |
 |---|---|
@@ -23,11 +23,12 @@ The entry point is `flash_loan(caller, asset, amount, receiver, data)` in [`cont
 | `caller.require_auth()` | authorizes the initiator |
 | `require_not_flash_loaning()` | rejects re-entry (`FlashLoanError::FlashLoanOngoing`); the single-flight guard shared with strategies |
 | `require_positive_amount(amount)` | rejects non-positive amounts |
-| `require_market_active(asset)` | rejects inactive markets |
-| `is_flashloanable` | rejects markets with flash loans disabled (`FlashLoanError::FlashloanNotEnabled`) |
+| `require_hub_active(hub_id)` | rejects an inactive or unknown hub |
+| `require_market_active(asset)` | rejects a `(hub, asset)` pair with no oracle configured |
+| `is_flashloanable` (from the pool's synced market params) | rejects markets with flash loans disabled (`FlashLoanError::FlashloanNotEnabled`) |
 | `require_wasm_receiver(receiver)` | rejects receivers that are not deployed Wasm contracts |
 
-The fee comes from the asset's `flashloan_fee` via `flash_loan_fee_on`, which floors a positive-rate dust fee up to 1 unit. The fee rate is capped at listing time by `MAX_FLASHLOAN_FEE_BPS = 500` bps (`FlashLoanError::StrategyFeeExceeds`). The controller sets `FlashLoanOngoing = true` for the call window, invokes the pool, clears the flag, records the market update, and emits `FlashLoanEvent`.
+The fee comes from the market's `flashloan_fee` via `flash_loan_fee_on`, which floors a positive-rate dust fee up to 1 unit. The fee rate is capped at listing time by `MAX_FLASHLOAN_FEE_BPS = 500` bps (`CollateralError::InvalidBorrowParams` if exceeded). The controller runs the pool call inside a flash-loan guard scope (`FlashLoanOngoing = true` for the call window, cleared on exit) and emits `FlashLoanEvent` afterward.
 
 ### Settlement by balance snapshot (ADR 0006)
 
@@ -59,8 +60,8 @@ sequenceDiagram
     participant RC as Receiver
     participant T as Token
     I->>C: flash_loan(caller, asset, amount, receiver, data)
-    C->>C: require_auth, active market, is_flashloanable, set FlashLoanOngoing
-    C->>P: flash_loan(initiator, receiver, amount, fee, data)
+    C->>C: require_auth, active hub + market, is_flashloanable, set FlashLoanOngoing
+    C->>P: flash_loan(hub_asset, initiator, receiver, amount, fee, data)
     P->>P: sync interest, snapshot pre_balance
     P->>T: transfer pool to receiver
     P->>P: assert balance == pre_balance - amount
@@ -101,15 +102,17 @@ Four strategy flows live in [`contracts/controller/src/strategies/`](https://git
 
 | Strategy | Signature (abbreviated) | Effect |
 |---|---|---|
-| `multiply` | `multiply(caller, account_id, e_mode_category, collateral_token, debt_to_flash_loan, debt_token, mode, swap, initial_payment, convert_swap)` | levered long: borrow, swap, supply |
-| `swap_debt` | `swap_debt(caller, account_id, existing_debt_token, amount, new_debt_token, swap)` | move debt from one asset to another |
-| `swap_collateral` | `swap_collateral(caller, account_id, current_collateral, amount, new_collateral, swap)` | move collateral from one asset to another |
-| `repay_debt_with_collateral` | `repay_debt_with_collateral(caller, account_id, collateral_token, collateral_amount, debt_token, swap, close_position)` | withdraw collateral, swap, repay debt |
+| `multiply` | `multiply(caller, account_id, spoke_id, collateral, debt_to_flash_loan, debt, mode, swap, initial_payment, convert_swap)` | levered long: borrow, swap, supply |
+| `swap_debt` | `swap_debt(caller, account_id, existing_debt, amount, new_debt, swap)` | move debt from one asset to another |
+| `swap_collateral` | `swap_collateral(caller, account_id, current, amount, new, swap)` | move collateral from one asset to another |
+| `repay_debt_with_collateral` | `repay_debt_with_collateral(caller, account_id, collateral, collateral_amount, debt, swap, close_position)` | withdraw collateral, swap, repay debt |
 
-Each requires account-owner authorization and runs the same market, oracle, e-mode, cap, and health checks as the underlying flows. The levered pipeline:
+Every asset argument (`collateral`, `debt`, `existing_debt`, `new_debt`, `current`, `new`) is a `HubAssetKey`, not a bare token address. `multiply` additionally takes the `spoke_id` the new or existing position opens on.
+
+Each requires account-owner authorization and runs the same market, oracle, spoke, cap, and health checks as the underlying flows. The levered pipeline:
 
 ```text
-auth -> flash guard -> account -> cache(policy) -> [preflight] -> prefetch ->
+auth -> flash guard -> account -> cache -> [preflight] -> prefetch ->
 mutate (borrow/withdraw/swap/deposit/repay) -> strategy_finalize
 ```
 
@@ -119,9 +122,11 @@ Solvency gates run at `strategy_finalize` (`require_post_pool_risk_gates`, then 
 
 Swap routing goes to an external aggregator router through `aggregator::AggregatorClient::execute_strategy(sender, total_in, swap_xdr)`. The payload, `StrategySwap` (see [`common/src/types/aggregator.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/common/src/types/aggregator.rs)), is opaque `Bytes` built off-chain and decoded by the router. The aggregator owns endpoint-token validation, slippage, referrals, and route execution. The controller decodes none of it: no paths, hops, pools, venues, splits, endpoint tokens, slippage floor, or referral id.
 
+The aggregator itself (also in this repo, at [`contracts/aggregator/`](https://github.com/XOXNO/rs-lending-xlm/tree/main/contracts/aggregator), but a separate contract and trust boundary from the controller) applies the same distrust one layer down: `dispatch_hop` measures each venue's real input/output balance delta rather than trusting the venue's return value, and reverts (`Error::ZeroOutput`, `Error::InvalidAmount`) on a zero-output or overspent hop. Route pools are untrusted; venue return values are advisory only.
+
 ### Output validation by balance delta (ADR 0005)
 
-The controller measures what crossed the router boundary instead of trusting router-reported amounts. The flow lives in `swap_tokens` in [`contracts/controller/src/strategies/swap.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/strategies/swap.rs):
+The controller measures what crossed the router boundary instead of trusting router-reported amounts. The flow lives in `swap_tokens` in [`contracts/controller/src/strategies/swap/mod.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/strategies/swap/mod.rs):
 
 1. **Validate** (`validate_strategy_swap`): `amount_in > 0` (`AmountMustBePositive`) and swap bytes non-empty (`InvalidPayments`). `amount_in` is the strategy's measured leg delta (the withdrawn or borrowed amount) bound to `execute_strategy.total_in`, not a value decoded from the payload. `token_in` and `token_out` are the assets the lending flow selected.
 2. **Snapshot** (`snapshot_swap_balances`): record the controller's own balances of both tokens.
@@ -176,9 +181,9 @@ The router call runs inside the flash-loan single-flight guard. `call_router_wit
 
 Facts from [`contracts/defindex-strategy/src/lib.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/defindex-strategy/src/lib.rs):
 
-- One WASM is deployed per underlying asset. Each vault (`from`) maps to one controller `account_id` stored in `DataKey::VaultAccount(Address)` (`0` means none); vaults do not share positions.
-- `__constructor(asset, init_args=[controller])` validates the asset is a listed market and caches `{asset, controller, pool}`.
-- `deposit` transfers tokens in, resolves and clears any stale vault account, authorizes the strategy-to-pool transfer, and calls `controller.supply`. Balances read back through `collateral_amount_for_token`.
+- One WASM is deployed per underlying asset, hub, and spoke. Each vault (`from`) maps to one controller `account_id` stored in `DataKey::VaultAccount(Address)` (`0` means none); vaults do not share positions.
+- `__constructor(asset, init_args=[controller, hub_id, spoke_id])` checks the `(hub_id, asset)` market is listed (`get_market_index` reverts otherwise) and caches `{hub_id, spoke_id, asset, controller, pool}`.
+- `deposit` transfers tokens in, resolves and clears any stale vault account, authorizes the strategy-to-pool transfer, and calls `controller.supply(..., spoke_id, ...)` to open or add to a position on the cached spoke. Balances read back through `collateral_amount_for_token`.
 - `withdraw` maps a full exit (`amount == balance()`) to the controller withdraw-all sentinel `0`; removed accounts report `0` collateral.
 - `harvest` publishes a DeFindex-compatible 12-decimal `price_per_share` derived from the market supply index (`supply_index_ray / RAY_PER_PPS`) and moves no funds.
 

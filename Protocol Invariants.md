@@ -78,6 +78,8 @@ HF                  = weighted_collateral / total_borrow
 | `HF < 1.0 WAD` with debt | liquidation is available |
 | no debt | `HF = i128::MAX` |
 
+A position can carry debt so small relative to collateral that the true ratio doesn't fit `i128` — an 18-decimal asset borrowed at 1 raw unit against real collateral, for instance. That case saturates to `HF = i128::MAX` instead of reverting the borrow; every HF consumer (the post-pool risk gate, liquidation eligibility, the view) treats an astronomically over-collateralized account as healthy rather than hard-failing it.
+
 The health factor uses liquidation thresholds, not LTV. A borrow check using liquidation thresholds would admit too much debt.
 
 ### Borrow admission (§3.2)
@@ -92,18 +94,16 @@ LTV gates new borrowing; the liquidation threshold gates liquidation. Configurat
 
 ### Liquidation progress (§3.3)
 
-Liquidation runs only when `HF < 1.0 WAD`. The controller tries the primary target, then the fallback target, then a maximum-collateral path for accounts the target paths cannot restore. The fallback path cannot make account health worse.
+Liquidation runs only when `HF < 1.0 WAD`. Repayment is sized to restore the account to its spoke's liquidation-curve target health factor (`DEFAULT_LIQUIDATION_TARGET_HF_WAD = 1.02 WAD` unless the spoke overrides it); a requested repayment above that ideal amount is capped. The liquidation bonus interpolates linearly between the asset's base bonus and its protocol max: the scale is 0 at the target health factor, reaches 1 at or below `hf_for_max_bonus_wad`, and the increment is weighted by `liquidation_bonus_factor_bps`.
 
 ```mermaid
 flowchart TD
     A{HF < 1.0 WAD?} -->|no| R[revert]
-    A -->|yes| B[try 1.02 target]
-    B -->|works| E[repay debt]
-    B -->|does not work| C[try 1.01 target]
-    C -->|works| E
-    C -->|does not work| D[max-collateral fallback]
-    D --> E
-    E --> F[seize collateral + bonus]
+    A -->|yes| B[resolve spoke liquidation curve]
+    B --> C[size repayment to target HF]
+    C --> D[interpolate bonus from HF depth]
+    D --> E[repay debt]
+    E --> F[seize collateral + bonus, per-asset caps]
     F --> G[protocol fee on bonus]
     G --> H{bad-debt threshold met?}
     H -->|yes| I[socialize loss into supply index]
@@ -129,6 +129,12 @@ Liquidation review needs before-and-after account snapshots: debt repaid, collat
 - rate slopes are monotonic and bounded by `MAX_BORROW_RATE_RAY`
 - `MinBorrowCollateralUsd` is non-negative, and gates debt-bearing accounts through the post-pool LTV collateral check
 
+When a spoke sets a liquidation-curve override, `validate_liquidation_curve` additionally requires:
+
+- `WAD < target_hf_wad <= MAX_LIQUIDATION_TARGET_HF_WAD`
+- `0 < hf_for_max_bonus_wad < target_hf_wad`
+- `bonus_factor_bps <= BPS`
+
 ### Oracle setup constraints (§4.2)
 
 Operators do not supply token or oracle decimals; the contracts read them on-chain during configuration. For each active market:
@@ -140,41 +146,41 @@ Operators do not supply token or oracle decimals; the contracts read them on-cha
 - Reflector `Twap` sources require `twap_records <= 12`
 - stale-price windows stay in `[60, 86_400]` seconds
 - sanity bounds: `0 < min_sanity_price_wad < max_sanity_price_wad`
-- tolerance bounds: `first_tolerance_bps < last_tolerance_bps`
+- tolerance is a single band built from one `tolerance_bps` input within `[MIN_TOLERANCE, MAX_TOLERANCE]` (150..2,500 BPS)
+- a `Single`-strategy market's sanity band is additionally capped at `MAX_SINGLE_SOURCE_SANITY_BAND_BPS` (1,000 BPS, i.e. 10%), measured midpoint-relative — the only defense a single unchecked source has; `PrimaryWithAnchor` markets are exempt
 
 ### Price resolution (§4.3)
 
 `OracleStrategy` values:
 
-- `Single` uses the primary source only. `Single` with Reflector `Spot` is rejected in non-testing builds.
-- `PrimaryWithAnchor` uses primary and anchor, then applies tolerance and policy checks.
+- `Single` uses the primary source only, gated by the tight sanity-band cap above rather than a read-mode restriction — a spot primary is allowed if the band is tight enough.
+- `PrimaryWithAnchor` uses primary and anchor, then applies the tolerance check. In production the primary must be a non-spot (TWAP) Reflector read when an anchor is present, and the pair must cross providers (one Reflector, one RedStone).
 
 With both primary and anchor available:
 
-1. Inside the first tolerance band, return the primary price.
-2. Inside the last tolerance band, return the midpoint.
-3. Outside the last band, strict paths revert and permissive paths return the primary price.
+1. Inside the tolerance band, the resolved price is the midpoint of the two.
+2. Outside the band, resolution reverts with `UnsafePriceNotAllowed`.
 
-`PrimaryWithAnchor` degrades to primary-only only when the anchor is missing, unreadable, or stale-and-unusable, and only when the active `OraclePolicy` allows `allows_degraded_dual_source`. Oracle samples dated beyond the clock-skew window always revert. See [[Oracle System]].
+Both sources are required and fail closed: a missing, stale, or unreadable primary or anchor reverts the read. There is no permissive out-of-band path and no degraded primary-only mode. Permissiveness exists only as a flow choosing not to read a price at all (ADR 0004) — never as relaxed validation of a price once read.
+
+Oracle samples dated beyond the clock-skew window always revert. Review new oracle code for timestamp handling, stale-cache behavior, and WAD normalization.
 
 ```mermaid
 flowchart TD
-    A[token_price asset] --> B{cache hit?}
-    B -->|yes| Z[return cached feed]
-    B -->|no| C{market usable?}
-    C -->|no| R1[revert]
-    C -->|yes| D{OracleStrategy}
-    D -->|Single| S[primary source]
-    D -->|PrimaryWithAnchor| T[primary + anchor]
-    S --> E[staleness, sanity, future checks]
+    A["token_price(asset)"] --> B{"cache hit?"}
+    B -->|yes| Z["return cached feed"]
+    B -->|no| C{"market usable?"}
+    C -->|no| R1["revert"]
+    C -->|yes| D{"OracleStrategy"}
+    D -->|Single| S["primary source"]
+    D -->|PrimaryWithAnchor| T["primary + anchor"]
+    S --> E["staleness, sanity, future checks"]
     T --> E
-    E --> F{inside first band?}
-    F -->|yes| G[primary price]
-    F -->|no| H{inside last band?}
-    H -->|yes| I[midpoint]
-    H -->|no| J{permissive cache?}
-    J -->|yes| G
-    J -->|no| R2[revert]
+    E --> F{"strategy"}
+    F -->|Single| G["primary price"]
+    F -->|PrimaryWithAnchor| H{"inside tolerance band?"}
+    H -->|yes| I["midpoint"]
+    H -->|no| R2["revert"]
     G --> Z
     I --> Z
 ```
@@ -242,3 +248,5 @@ Minimum properties to confirm: scaled-to-actual reconstruction; `revenue_ray <= 
 - [[Risk and Liquidations]]
 - [[Flash Loans and Strategies]]
 - [[Formal Verification]]
+- [README.md](https://github.com/XOXNO/rs-lending-xlm/blob/main/README.md)
+- [SECURITY.md](https://github.com/XOXNO/rs-lending-xlm/blob/main/SECURITY.md)
