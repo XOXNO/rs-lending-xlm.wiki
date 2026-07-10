@@ -43,7 +43,7 @@ Scenarios group into one Cargo test binary per domain (`tests/<domain>/main.rs`)
 | `smoke_test` | Fast end-to-end sanity: supply, borrow, liquidate, interest, e-mode, revenue. |
 | `controller` | Positions, supply/borrow/repay/withdraw, liquidation, admin, e-mode, flash loan, keeper, views. |
 | `governance` | Admin-input validation on the governance forwarders: market creation, asset config, IRM, position limits, oracle config and tolerance probing. |
-| `oracle` | Tolerance bands, staleness, dual-source, TWAP, RedStone, DEX USD repricing. |
+| `oracle` | Tolerance bands, staleness, dual-source, TWAP, RedStone, Xoxno (incl. a real-adapter e2e), DEX USD repricing. |
 | `pool` | Interest curves, rewards, revenue, pool math. |
 | `strategy` | Multiply, swap collateral and debt, router guards, happy and edge paths. |
 | `fuzz` | Proptest properties (see below). |

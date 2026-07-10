@@ -63,7 +63,7 @@ The repository carries a [STRIDE](https://github.com/XOXNO/rs-lending-xlm/blob/m
 
 ## Fail-closed oracle stance
 
-Solvency-relevant pricing has one fail-closed rule: a price resolves through up to two independent providers (Reflector SEP-40 and RedStone) cross-checked against a per-market tolerance band, or the call reverts. There's no permissive variant that accepts a degraded or single-source price on a solvency-relevant path.
+Solvency-relevant pricing has one fail-closed rule: a price resolves through up to two independent providers (Reflector SEP-40, RedStone, or the first-party Xoxno adapter) cross-checked against a per-market tolerance band, or the call reverts. There's no permissive variant that accepts a degraded or single-source price on a solvency-relevant path.
 
 Oracle exposure differs by flow, not by relaxing that rule, but by whether the flow reads a price at all:
 

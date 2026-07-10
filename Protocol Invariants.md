@@ -140,7 +140,7 @@ When a spoke sets a liquidation-curve override, `validate_liquidation_curve` add
 Operators do not supply token or oracle decimals; the contracts read them on-chain during configuration. For each active market:
 
 - token decimals come from the token contract; per-source decimals come from the configured oracle source
-- Reflector decimals fall in `[1, 18]`; RedStone decimals are fixed
+- Reflector decimals fall in `[1, 18]`; RedStone decimals are fixed; Xoxno decimals are probed from the adapter's SEP-40 `decimals()` at listing
 - `PrimaryWithAnchor` requires an anchor source, and `primary != anchor`
 - required feeds resolve during configuration
 - Reflector `Twap` sources require `twap_records <= 12`
@@ -154,7 +154,7 @@ Operators do not supply token or oracle decimals; the contracts read them on-cha
 `OracleStrategy` values:
 
 - `Single` uses the primary source only, gated by the tight sanity-band cap above rather than a read-mode restriction — a spot primary is allowed if the band is tight enough.
-- `PrimaryWithAnchor` uses primary and anchor, then applies the tolerance check. In production the primary must be a non-spot (TWAP) Reflector read when an anchor is present, and the pair must cross providers (one Reflector, one RedStone).
+- `PrimaryWithAnchor` uses primary and anchor, then applies the tolerance check. In production the primary must be a non-spot (TWAP) Reflector read when an anchor is present, and the pair must cross providers (any two of Reflector, RedStone, Xoxno) and never share a contract address.
 
 With both primary and anchor available:
 

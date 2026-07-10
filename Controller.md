@@ -74,8 +74,8 @@ Every admin entrypoint above is owner-gated, and the owner is the governance tim
 
 Price integrity controls borrow capacity, liquidation, and bad-debt risk. The controller resolves a price through `token_price` ([contracts/controller/src/oracle/price.rs](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/oracle/price.rs)), normalized to WAD. Each market's `MarketOracleConfig` selects an `OracleStrategy` over a primary source and an optional anchor source:
 
-- A source is a Reflector source (`Spot` or `Twap(records)` read mode) or a RedStone spot source.
-- `OracleStrategy::Single` uses the primary source alone. In production it must be a Reflector TWAP — a naked spot read (Reflector spot, or any RedStone source) is rejected at listing time.
+- A source is a Reflector source (`Spot` or `Twap(records)` read mode), a RedStone spot source, or a Xoxno spot source (the first-party adapter, RedStone wire shape).
+- `OracleStrategy::Single` uses the primary source alone. Any source shape qualifies, spot included; the defense is the listing-time sanity band, capped at ±10% for `Single` markets (`SanityBandTooWideForSingleSource`).
 - `OracleStrategy::PrimaryWithAnchor` reads both sources, requires them to come from different providers in production, and cross-checks them against the market's tolerance band: inside the band it returns the midpoint, outside it reverts (`UnsafePriceNotAllowed`). There is no permissive fallback.
 
 Every resolved price also has to clear a per-market sanity range (`[min_sanity_price_wad, max_sanity_price_wad]`) and an unconditional clock-skew guard that rejects timestamps more than 60 seconds in the future.

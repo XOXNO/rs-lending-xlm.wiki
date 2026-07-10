@@ -16,14 +16,15 @@ read primary (+ anchor)  ->  tolerance band check  ->  sanity bounds  ->  USD WA
 
 ## Providers
 
-Two interchangeable providers ship today. Either can be the `primary` or the `anchor`. Definitions live in [`contracts/controller/src/oracle/providers/`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/oracle/providers).
+Three interchangeable providers ship today. Any can be the `primary` or the `anchor`. Definitions live in [`contracts/controller/src/oracle/providers/`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/oracle/providers).
 
 | Provider | Kind | Read modes | USD base requirement | Staleness bound |
 | --- | --- | --- | --- | --- |
 | Reflector | `ReflectorSep40` (SEP-40) | `Spot` or `Twap(records)` | Must read a USD base (`base() == USD`), else `InvalidOracleBase` | Market-level `max_price_stale_seconds` |
 | RedStone | `RedStonePriceFeed` (pull-based, by `feed_id`) | spot | USD-denominated by construction | Per-source `max_stale_seconds`, fixed `REDSTONE_DECIMALS` |
+| Xoxno | `XoxnoPriceFeed` (first-party adapter, by `feed_id`) | spot | USD-denominated by construction | Per-source `max_stale_seconds`, decimals probed from the adapter's SEP-40 `decimals()` at listing |
 
-Reflector aggregates CEX feeds and derives DEX feeds, read as spot or as a TWAP over a requested record count (at most `MAX_TWAP_RECORDS` = 12, requiring sufficient non-empty history). RedStone is a pull-based feed identified by a `feed_id`, carrying its own staleness bound and dual publish/write timestamps. A market can also point a source at the protocol's own [`xoxno-oracle-adapter`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/xoxno-oracle-adapter) — a self-hosted, N-of-M-signed contract that exposes the same Reflector- and RedStone-shaped reads — instead of an external provider; see [[Security]] for its trust model.
+Reflector aggregates CEX feeds and derives DEX feeds, read as spot or as a TWAP over a requested record count (at most `MAX_TWAP_RECORDS` = 12, requiring sufficient non-empty history). RedStone is a pull-based feed identified by a `feed_id`, carrying its own staleness bound and dual publish/write timestamps. Xoxno is the protocol's own [`xoxno-oracle-adapter`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/xoxno-oracle-adapter) — a self-hosted, N-of-M-signed contract serving the RedStone wire shape — listed under its own variant so it counts as an independent provider next to both external ones; see [[Security]] for its trust model.
 
 ## Strategies
 
@@ -38,17 +39,17 @@ Each market sets its strategy through `OracleStrategy`:
 
 `validate_oracle_config_shape` enforces two rules on a `PrimaryWithAnchor` pair.
 
-Primary and anchor must not read the same feed, compared by feed identity (provider, contract, asset/feed key) and ignoring policy-only fields such as RedStone `max_stale_seconds`, else `GenericError::InvalidExchangeSrc`. This check always applies.
+Primary and anchor must not read the same feed, compared by feed identity (provider, contract, asset/feed key) and ignoring policy-only fields such as `max_stale_seconds`, else `GenericError::InvalidExchangeSrc`. RedStone and Xoxno share a wire ABI, so the same `(contract, feed_id)` pair counts as the same feed across the two variant names. This check always applies.
 
-In production builds (`not(feature = "testing")`), the pair must also cross providers: one Reflector, one RedStone. That puts the two sources behind independent trust boundaries, so one provider's failure moves only one side and trips the deviation check instead of both prices sliding together. A same-provider pair, such as Reflector spot against Reflector TWAP, shares one trust boundary and fails this rule.
+In production builds (`not(feature = "testing")`), the pair must also cross providers — any two of Reflector, RedStone, and Xoxno. That puts the two sources behind independent trust boundaries, so one provider's failure moves only one side and trips the deviation check instead of both prices sliding together. A same-provider pair, such as Reflector spot against Reflector TWAP, shares one trust boundary and fails this rule. The pair must also never share a contract address across variants: the dual-ABI Xoxno adapter listed once as a Reflector-shaped source and once as a Xoxno source would be one aggregation state posing as two opinions.
 
-Production also requires a non-spot (TWAP) Reflector primary when an anchor is present; a spot primary paired with an anchor reverts `GenericError::SpotOnlyNotProductionSafe`. RedStone always reads spot, so it can only sit on the anchor leg of a production `PrimaryWithAnchor` pair, never the primary.
+Production also requires a non-spot (TWAP) Reflector primary when an anchor is present; a spot primary paired with an anchor reverts `GenericError::SpotOnlyNotProductionSafe`. RedStone and Xoxno always read spot, so they can only sit on the anchor leg of a production `PrimaryWithAnchor` pair, never the primary.
 
 ### Sanity-band guardrail for `Single` markets
 
 A `Single` market has no second source to cross-check against, so its listing-time sanity band is the only defense against a bad price. `validate_single_source_sanity_band` caps that band, measured as the midpoint-relative half-width `(max_wad − min_wad) / (max_wad + min_wad)`, at `MAX_SINGLE_SOURCE_SANITY_BAND_BPS` = 1000 (10%). Wider bands revert `OracleError::SanityBandTooWideForSingleSource` at listing time.
 
-This applies regardless of read mode: a `Single` market can use a spot Reflector or RedStone primary as long as its band is tight. That's what makes single-source listings viable for slow-moving RWA feeds (e.g. NAV prices), where a TWAP would smooth nothing new. `PrimaryWithAnchor` markets are exempt from this cap: the anchor's tolerance check at read time is their second opinion.
+This applies regardless of read mode: a `Single` market can use a spot Reflector, RedStone, or Xoxno primary as long as its band is tight. That's what makes single-source listings viable for slow-moving RWA feeds (e.g. NAV prices), where a TWAP would smooth nothing new. `PrimaryWithAnchor` markets are exempt from this cap: the anchor's tolerance check at read time is their second opinion.
 
 ## Tolerance band and final-price selection
 
@@ -101,7 +102,7 @@ A spoke normally prices a hub asset through the hub-level `MarketOracleConfig` a
 
 ## Listing-time validation
 
-Governance schedules oracle config through `propose(AdminOperation::ConfigureMarketOracle)` and `EditOracleTolerance`, which resolve and validate before scheduling controller `set_market_oracle_config`; the controller re-checks quote-market invariants at execution before persisting. Validation lives in `contracts/governance/src/validate/{oracle_config.rs, oracle_probe.rs, tolerance.rs}` and covers: strategy/anchor coherence, primary/anchor diversity, the production spot-primary rule, the `Single`-market sanity-band cap, token decimals, staleness and sanity bounds, and a live feed read per source. For a Reflector source: USD base, oracle decimals in `[1, 18]`, resolution bounds, a live `lastprice`, and TWAP history sufficiency. For a RedStone source: a staleness bound and a live `read_price_data` validated on its package and write timestamps. `EditOracleTolerance` re-validates only the tolerance input and does not re-probe sources. See [[Governance and Timelock]] for the schedule and execute flow.
+Governance schedules oracle config through `propose(AdminOperation::ConfigureMarketOracle)` and `EditOracleTolerance`, which resolve and validate before scheduling controller `set_market_oracle_config`; the controller re-checks quote-market invariants at execution before persisting. Validation lives in `contracts/governance/src/validate/{oracle_config.rs, oracle_probe.rs, tolerance.rs}` and covers: strategy/anchor coherence, primary/anchor diversity, the production spot-primary rule, the `Single`-market sanity-band cap, token decimals, staleness and sanity bounds, and a live feed read per source. For a Reflector source: USD base, oracle decimals in `[1, 18]`, resolution bounds, a live `lastprice`, and TWAP history sufficiency. For a RedStone source: a staleness bound, the fixed 8-decimal RedStone width, and a live `read_price_data` validated on its package and write timestamps. For a Xoxno source: the same feed probe, except decimals are read live from the adapter's SEP-40 `decimals()` and stored. `EditOracleTolerance` re-validates only the tolerance input and does not re-probe sources. See [[Governance and Timelock]] for the schedule and execute flow.
 
 ## Residual risks
 

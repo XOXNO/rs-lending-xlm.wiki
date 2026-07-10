@@ -44,6 +44,7 @@ flowchart TB
         Token["SAC / SEP-41 token contracts"]
         Reflector["Reflector oracle contracts"]
         RedStone["RedStone price-feed contracts"]
+        XoxnoOracle["XOXNO oracle adapter (first-party)"]
         Router["Aggregator router"]
         Accumulator["Revenue accumulator"]
     end
@@ -61,6 +62,7 @@ flowchart TB
 
     Controller --> Reflector
     Controller --> RedStone
+    Controller --> XoxnoOracle
     Controller --> Router
     Controller --> Token
     Pool --> Token
@@ -73,7 +75,7 @@ The call graph runs one direction:
 
 - Users, liquidators, and integrators call the controller for `supply`, `borrow`, `repay`, `withdraw`, `liquidate`, `flash_loan`, and the leverage strategies (`multiply`, `swap_debt`, `swap_collateral`, `repay_debt_with_collateral`).
 - Governance owns the controller. A single `propose(proposer, op, salt)` entrypoint schedules any admin change as a typed `AdminOperation`; it runs only after the timelock delay, through `execute` for controller-targeted operations or `execute_self` for governance's own settings (role grants, delay updates, upgrades, ownership transfer). Emergency `pause` and `unpause` stay immediate.
-- The controller calls the central pool over the typed `LiquidityPoolInterface`, reads prices from Reflector and RedStone, calls the aggregator router for strategy swaps, and moves tokens.
+- The controller calls the central pool over the typed `LiquidityPoolInterface`, reads prices from Reflector, RedStone, and the first-party XOXNO oracle adapter, calls the aggregator router for strategy swaps, and moves tokens.
 - The central pool does hub-asset-scoped accounting and token custody for requests the controller authorizes. It calls no oracle, router, governance, or other pool.
 
 The controller is the single user-facing risk authority. The pool is the single custody surface.
