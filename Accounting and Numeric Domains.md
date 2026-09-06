@@ -1,110 +1,125 @@
 # Accounting and Numeric Domains
 
-How XOXNO Lending stores balances as scaled shares against per-market indexes, which fixed-point domain each value lives in, and which rounding direction applies at each conversion.
+This reference defines the units and rounding used to turn lending shares into token amounts and risk values. For the effect on balances over time, start with [[Interest Rates]].
 
-Soroban has no floating-point or decimal type. The protocol stores every fraction as an integer scaled by a fixed factor, and sizes each scale for the precision its job needs. Account positions hold scaled shares rather than current token amounts, so interest reaches every holder by moving one index instead of rewriting accounts.
+## Units
 
-## Numeric domains
+| Quantity | Representation |
+| --- | --- |
+| Token transfers, market cash, supply and borrow caps | Native token base units |
+| Supply shares, debt shares, indexes, rates, utilization, rate-engine asset values | RAY: `10^27` |
+| USD values, prices per whole token, health factor | WAD: `10^18` |
+| Risk ratios, reserve factor, fees | BPS: `10,000` equals 100% |
+| Interest-accrual time | Milliseconds; one year is `31,556,926,000` ms |
 
-The protocol uses four scales (`common/src/constants/shared.rs`):
+For example, a 7-decimal token represents one whole token as `10^7` base units. One RAY represents an index of 1.0; `0.05 * RAY` represents a 5% annual rate. A token amount, a USD value, and an index are different quantities even when all three use integers.
 
-| Domain | Scale | Used for |
-|---|---:|---|
-| Asset-native | token decimals | Token transfers and user-entered amounts (the token-contract boundary) |
-| BPS | `10_000` | LTV, liquidation threshold, liquidation bonus, liquidation fees, reserve factor, oracle tolerances |
-| WAD | `10^18` | USD values, health factor, normalized oracle prices |
-| RAY | `10^27` | Interest rates, supply and borrow indexes, scaled balances |
+## Shares and token amounts
 
-Constants live in [`common/src/constants/shared.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/common/src/constants/shared.rs) (`RAY = 1e27`, `WAD = 1e18`, `BPS = 10_000`). The typed `Ray`, `Wad`, and `Bps` wrappers in [`common/src/math/fp.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/common/src/math/fp.rs) sit over the core `mul_div` and `rescale` primitives in [`common/src/math/fp_core.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/common/src/math/fp_core.rs).
+A position stores shares against its market's supply or borrow index. Multiplying shares by the index produces a RAY-denominated asset value, not a transfer amount. A second conversion returns native token units.
 
-Token amounts enter and leave protocol math in asset-native decimals. Solvency and prices compute in WAD. Rates, indexes, and stored balances are RAY. Most scale bugs come from comparing an asset-native value to a WAD value, mixing a WAD price with a RAY index, or truncating before converting.
+The expressions below describe rounding of the complete fraction. They do not imply unchecked Rust multiplication.
 
-## Scaled balances
-
-A position does not store its current token balance. It stores a scaled balance in RAY against the market's supply or borrow index, and the protocol reconstructs the actual amount at read time:
-
-```text
-supply_actual = scaled_supply * supply_index / RAY
-borrow_actual = scaled_debt   * borrow_index / RAY
+```rust
+let amount_ray = token_units * 10_i128.pow(27 - token_decimals);
+let value_ray = round(shares_ray * index_ray / RAY);
+let token_units = round(value_ray / 10_i128.pow(27 - token_decimals));
+let shares_ray = round(amount_ray * RAY / index_ray);
 ```
 
-For a fixed scaled amount, a higher index reconstructs a higher actual balance. Storage writes update the scaled share; views and solvency checks derive the actual amount from the current index. [[Architecture Decisions]] records this choice in ADR 0002 ([`architecture/decisions/0002-per-side-scaled-balance-storage.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0002-per-side-scaled-balance-storage.md)).
+| Conversion | Rounding |
+| --- | --- |
+| Mint supply shares from a deposit | Floor |
+| Burn supply shares for a partial withdrawal | Ceil |
+| Mint debt shares for a borrow | Ceil |
+| Burn debt shares for a partial repayment | Floor |
+| Pay a supply claim in tokens | Floor at both conversion steps |
+| Calculate tokens needed to close all debt | Ceil at both conversion steps |
+| Display a position balance | Half-up at both conversion steps |
 
-A borrow that scales to zero shares would debit pool cash and transfer real tokens while recording no debt: a free borrow. At an extreme borrow index (bounded by `MAX_BORROW_INDEX_RAY`) a tiny raw amount can floor to zero scaled shares, so `accrue_borrow` rejects any positive raw amount that would mint zero scaled debt with `BorrowRoundsToZeroShares` ([`contracts/pool/src/lib.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/lib.rs)).
+A withdrawal request at least as large as the displayed supply balance burns all its shares and pays the floor-valued amount. Repayment at least as large as the ceiled debt value closes all debt shares and refunds excess. Positive supply or debt mints, and positive withdrawal or net-repayment burns, reject a zero-share result.
 
-### Per-side storage layout
+The displayed balance can therefore differ from the amount paid on withdrawal or needed for a complete debt close. Use the relevant operation's rounding rule when preparing a transaction.
 
-Account state splits into three persistent keys so a supply-only or repay-only flow never reads or writes the unrelated side:
+## Same-market settlement
 
-| Storage key | Holds |
-|---|---|
-| `AccountMeta(account_id)` | owner, e-mode category id, position mode |
-| `SupplyPositions(account_id)` | `Map<HubAssetKey, AccountPositionRaw>` |
-| `BorrowPositions(account_id)` | `Map<HubAssetKey, DebtPositionRaw>` |
+Repaying debt from collateral in the exact same hub market burns supply and debt shares without moving tokens or changing cash.
 
-The market's `HubAssetKey` (hub id plus asset address) is the map key, the storage family identifies the side, and the account id is the key discriminant. The collateral side (`AccountPositionRaw`) stores the scaled amount plus an open-time snapshot of the asset's risk parameters (`liquidation_threshold_bps`, `liquidation_bonus_bps`, `loan_to_value_bps`). The debt side (`DebtPositionRaw`) stores only the scaled amount, reading debt-side risk parameters from live market config instead of snapshotting them. Each side map is bounded by `POSITION_LIMIT_MAX = 10`.
-
-## Interest accrues by moving one index
-
-Interest does not touch individual accounts. Before each asset-scoped pool mutation, the pool advances the market's indexes through `global_sync` ([`contracts/pool/src/interest.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/interest.rs)). Because every holder of that market reconstructs from the same index, advancing it credits interest to all suppliers and charges all borrowers in one step, with no per-account sweep.
-
-```text
-elapsed time -> utilization -> borrow rate -> compound factor -> borrow index
-borrow index -> accrued interest -> supplier rewards (-> supply index)
-                                 -> protocol fee   (-> revenue_ray)
+```rust
+let overlap = min(requested_tokens, min(floor(supply_value), ceil(debt_value)));
 ```
 
-Index invariants ([`architecture/INVARIANTS.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/INVARIANTS.md)):
+A side closes fully only when the overlap exhausts its conservative value. Otherwise, the supply burn rounds up and the debt burn rounds down, each capped at the held shares. Positive settlement must burn shares on both sides. See [[Strategies]].
 
-- The borrow index does not decrease during accrual. The interest factor is `>= RAY`, so `new_borrow_index >= old_borrow_index`. The rate model is capped by `MAX_BORROW_RATE_RAY` (`= 2 * RAY`), and the pool splits long idle intervals into bounded chunks before compounding.
-- The supply index does not decrease during normal accrual: `new_supply_index >= old_supply_index`. The one path allowed to lower it is bad-debt socialization (`apply_bad_debt_to_supply_index`), which floors the result at `SUPPLY_INDEX_FLOOR_RAW = 10^18` raw RAY. Revenue accrual stops at or below the floor so a near-zero index cannot divide by zero. See [[Risk and Liquidations]].
-- Empty-market utilization is zero. `U = borrowed_actual / supplied_actual`, and if supplied value is zero then `U = 0`, which avoids an undefined rate for a new or emptied market.
+## Revenue and backing
 
-### Interest split
+Revenue shares are included in total supply shares. Minting protocol revenue increases both totals equally; a revenue claim burns both equally. Reclassifying seized collateral as revenue leaves total supplied shares unchanged.
 
-Borrow-index accrual creates the interest, and the reserve factor divides it between protocol revenue and supplier rewards:
-
-```text
-accrued_interest = new_total_debt - old_total_debt
-protocol_fee     = accrued_interest * reserve_factor_bps / BPS
-supplier_rewards = accrued_interest - protocol_fee
-
-accrued_interest = supplier_rewards + protocol_fee
+```rust
+let revenue_tokens = floor(revenue_share_value);
+let payout = min(cash, revenue_tokens);
+let burned = if payout == 0 {
+    0
+} else if payout == revenue_tokens {
+    revenue_shares
+} else {
+    ceil(revenue_shares * payout / revenue_tokens)
+};
 ```
 
-The pool holds protocol revenue as a scaled supply claim (`revenue_ray`), so it appreciates with the supply index until claimed. The invariant `0 <= revenue_ray <= supplied_ray` holds at all times.
+No payout means no burn. A positive payout with zero share burn rejects. Other market guards can still prevent the claim.
 
-## Conversions and rounding direction
+Market backing is assessed in native units:
 
-Fixed-point multiplication and division default to half-up rounding unless the call site picks floor or ceil (`mul_div_half_up` in [`common/src/math/fp_core.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/common/src/math/fp_core.rs)):
-
-```text
-mul(a, b, precision) = (a * b + precision / 2) / precision
-div(a, b, precision) = (a * precision + b / 2) / b
+```rust
+let shortfall = max(0, floor(total_supply_value) - (cash + ceil(total_debt_value)));
 ```
 
-Each operation differs from the exact value by at most half a unit in the target precision. Decimal rescaling between domains (`rescale_half_up`, `rescale_floor`, `rescale_ceil`) follows the same rule per direction: upscaling is exact, and downscaling rounds half-up, floor, or ceil as the call site selects.
+The implementation uses saturating addition and subtraction for this check. A positive shortfall blocks new supply. Recapitalization fills at most the shortfall, refunds excess, and mints no shares. The cash, utilization, backing, and zero-supply-with-debt checks serve different purposes; they do not establish a single exact balance-sheet equality after every operation. See [[Central Pool]].
 
-Where rounding can affect a gate, the protocol rounds against the account so slack cannot loosen a safety check ([`contracts/controller/src/risk/totals.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/risk/totals.rs)):
+## Interest calculation
 
-| Value | Rounding | Reason |
-|---|---|---|
-| Neutral position value (`position_value`) | half-up at each step | Displays, dust floors, liquidation share proportions |
-| Collateral value for a gate (`position_value_floor`) | floor at each step | Slack cannot inflate borrowing capacity or the HF numerator |
-| Debt value for a gate (`position_value_ceil`) | ceil at each step | Slack cannot understate what is owed |
-| Liquidation-threshold weighting (`weighted_collateral`) | floor | The HF numerator cannot gain from weighting rounding |
-| Health factor (weighted collateral / debt) | floor, saturating (`div_floor_saturating`) | HF cannot round upward across the `1.0` boundary; a real but unrepresentable ratio (tiny debt against outsized collateral) saturates to the same `i128::MAX` sentinel as the no-debt case instead of reverting a healthy borrow |
+Accrual converts annual borrow APR to a per-millisecond rate, then approximates exponential growth through the eighth-order Taylor term. Elapsed time is split into chunks of at most one year; each chunk uses its starting utilization and recalculates the rate. Rate selection and the compounding series use half-up arithmetic.
 
-Token-boundary conversions pick direction by who benefits. User-credit legs floor (`rescale_floor`, `to_asset_floor`), and user-debit legs ceil (`rescale_ceil`, `to_asset_ceil`). A liquidation's debt close amount uses a ceiling conversion so a borrower's full debt is never understated.
+Borrower interest is the difference between half-up-valued debt at the new and old indexes. The reserve factor allocates a half-up protocol fee; the remainder is the supplier reward. The supply-index update floors the resulting total value per share and respects the old index and the index ceiling. Reward not represented by that index increase joins the protocol reward. Revenue-share conversion then floors at the new supply index and is capped by remaining total-share capacity. Exact conservation of booked value is not guaranteed after these floors and caps.
 
-## Reserve and revenue accounting
+The projections and mutations use the same accrual calculation. Timing can still change results: rates are fixed within each chunk, and integer rounding and Taylor approximation depend on the partition. There is no general guarantee of equality, monotonicity under finer partitioning, or an exact continuous exponential bound.
 
-- Reserve availability: no operation transfers more liquidity than the pool holds. The cap applies to borrow, withdraw, strategy borrow legs, flash-loan starts, and revenue claims, and the controller checks it before the token transfer.
-- Revenue claim: a claim cannot exceed current reserves. When reserves sit below the realized treasury claim, the pool transfers the available amount and burns the matching share of scaled revenue, which preserves `revenue_ray <= supplied_ray`.
+## Risk valuation
 
-## See also
+Valuation converts shares to a RAY asset value, rescales that value to WAD, then multiplies by the USD price. Collateral used in borrowing and health checks rounds down at every step; debt used in those checks rounds up. Collateral weighting also rounds down.
 
-- [[Risk and Liquidations]]
-- [[Central Pool]]
-- [[Protocol Invariants]]
-- [[Architecture Decisions]]
+```rust
+let asset_ray = round(shares_ray * index_ray / RAY);
+let asset_wad = round(asset_ray / 1_000_000_000);
+let value_usd_wad = round(asset_wad * price_wad / WAD);
+let health_factor_wad = floor(weighted_collateral_wad * WAD / debt_wad);
+```
+
+Health factor saturates at `i128::MAX`; debt-free accounts use the same sentinel. Unweighted collateral used for liquidation proportions and dust eligibility rounds half-up. The rules for LTV, stored thresholds, and liquidation eligibility are explained in [[Health Factor and Collateral]] and [[Risk and Liquidations]].
+
+## Numeric limits
+
+| Bound | Value and consequence |
+| --- | --- |
+| Listed token decimals | `3..=18`; token-to-RAY upscaling is exact |
+| Initial supply and borrow indexes | `10^27` |
+| Supply and borrow index ceiling | `10^36` |
+| Supply-index floor after bad-debt socialization | `10^24` |
+| Maximum annual borrow rate | `2 * RAY`, or 200% APR |
+| Maximum configured flash-loan fee | 500 BPS, or 5% |
+| Maximum configured positions per side | 5 supply positions and 5 debt positions |
+
+At the supply-index floor, the same deposit needs up to 1,000 times as many shares as at the initial index. The floor prevents division by a zero index; it does not guarantee backing. Bad-debt losses can leave residual claims that require recapitalization.
+
+Amounts must be nonnegative at protocol boundaries. Multiplication and division use checked arithmetic with an exact wider intermediate when needed. Overflow rejects except at explicitly saturating operations; division by zero rejects. Half-up rounds a nonnegative exact half upward. Signed decimal downscaling rounds exact halves away from zero.
+
+Caps must fit the token-to-RAY domain. Even valid caps and bounded indexes do not guarantee that all future accrued values fit: value overflow can occur before an index reaches its ceiling, and mutations that accrue first can then fail. At the borrow-index ceiling, further accrual creates no borrower interest.
+
+For full equations, fee rounding, cap conversion, and arithmetic limits, see the [formulas reference](https://github.com/XOXNO/rs-lending-xlm/blob/main/docs/reference/formulas.md).
+
+## Related reading
+
+- [[Interest Rates]] — utilization, accrual, and supplier returns.
+- [[Central Pool]] — custody, cash, and protocol revenue.
+- [[Protocol Invariants]] — constraints across the protocol.

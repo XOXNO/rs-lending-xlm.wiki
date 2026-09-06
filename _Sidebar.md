@@ -1,28 +1,38 @@
 ### XOXNO Lending
 
-**Overview**
+**Learn**
+
 - [[Home]]
 - [[Architecture Overview]]
+- [[Health Factor and Collateral]]
+- [[Interest Rates]]
 
-**Contracts**
-- [[Controller]]
-- [[Central Pool]]
-- [[Governance and Timelock]]
-- [[Oracle System]]
+**Use the protocol**
 
-**Protocol mechanics**
-- [[Accounting and Numeric Domains]]
+- [[Managing Positions]]
 - [[Risk and Liquidations]]
 - [[Flash Loans and Strategies]]
-- [[Protocol Invariants]]
+- [[Flash Loans]]
+- [[Strategies]]
+- [[Vault Integration]]
 
-**Design decisions**
+**Prices and administration**
+
+- [[Oracle System]]
+- [[Governance and Timelock]]
+- [[Security]]
+
+**Integration and review**
+
+- [[Controller]]
+- [[Central Pool]]
+- [[Oracle Configuration]]
+- [[Accounting and Numeric Domains]]
+- [[Protocol Invariants]]
 - [[Architecture Decisions]]
 
-**Security & verification**
-- [[Security]]
-- [[Formal Verification]]
-- [[Testing and Quality]]
+**Contribute and verify**
 
-**Development**
 - [[Building and Contributing]]
+- [[Testing and Quality]]
+- [[Formal Verification]]

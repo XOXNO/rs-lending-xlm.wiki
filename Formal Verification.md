@@ -1,193 +1,120 @@
 # Formal Verification
 
-This page describes how XOXNO Lending proves protocol invariants with Certora, how the specs map to the contracts, and how to run the prover.
+Certora Sunbeam checks selected protocol properties against a model of the contracts. Formal verification complements [[Testing and Quality]] and security review; compilation or a successful job submission does not establish a proof result.
 
-The protocol uses [Certora Sunbeam](https://docs.certora.com/en/latest/docs/sunbeam/index.html) to verify critical invariants. Specs are Rust functions annotated with CVLR `#[rule]`, compiled to WASM, and discharged by Certora's SMT prover.
+A verdict applies to the exact artifact, configuration, and assumptions in its report. A timeout, skipped rule, or tooling error leaves the property unproved for that run.
 
-> **Status: pre-audit.** Formal verification is one track in the launch acceptance matrix, not a finished proof set. Profiles must complete *without failed rules*, and several heavy configs are documented as timeout-prone (you run them one rule at a time). This page does not claim every property is proven.
+## What the rules cover
 
-Sources: [`certora/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/certora/README.md), [`certora/profiles.json`](https://github.com/XOXNO/rs-lending-xlm/blob/main/certora/profiles.json), and the invariant inventory in [`architecture/INVARIANTS.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/INVARIANTS.md).
+Rules are grouped by the component whose behavior they check. Each group has focused rule modules, fixtures, and prover configurations under `certora/`.
 
-## How specs map to contracts
+| Area | Properties under review |
+| --- | --- |
+| `common` | Fixed-point bounds, rounding, interest, and valuation arithmetic. |
+| `pool` | Shares, indexes, cash, revenue, settlement, fees, and flash accounting. |
+| `controller` | Account isolation, solvency gates, position actions, liquidations, and strategies. |
+| `price-aggregator` | Price-source admission, freshness, tolerance, caching, and fail-closed behavior. |
+| Shared summaries | Assumptions about cross-contract behavior used by other rules. |
 
-The specs are partitioned by crate and WASM boundary (`common`, `pool`, `controller`), not by proof theme. Each layer documents its domain invariants in its own `spec/README.txt`.
+[[Protocol Invariants]] describes the required properties. A rule proves only the property it expresses within its modeled domain; a directory or profile name is not a claim of complete coverage.
 
-```text
-certora/
-├── common/          # fixed-point and rate math
-├── pool/            # pool accounting and summary-contract proofs
-├── controller/      # solvency, liquidation, oracle, strategy rules
-│   ├── harness/
-│   ├── confs/
-│   └── spec/        # README.txt — domain invariant + conf map
-├── shared/          # cross-contract summaries
-├── scripts/         # run_profile.py, run-all.sh, check_orphans.py, check_invariant_coverage.py
-├── profiles.json    # sanity | fast | core | critical | heavy | manual | all
-└── compile_all.sh
-```
+## Understand the proof boundary
 
-Each layer carries one proof domain:
+Pool rules exercise accounting transitions before token transfers. They do not model arbitrary token behavior, callbacks, allowances, reentrancy, or transaction rollback.
 
-| Layer | WASM | Proof domain |
-| --- | --- | --- |
-| `common` | `common.wasm` | Fixed-point math (`math`) and the interest-rate model (`rates`). |
-| `pool` | `pool.wasm` | Pool accounting integrity, additivity, and summary-contract proofs. |
-| `controller` | `controller.wasm` | Solvency, liquidation, oracle composition and tolerance, strategy, health, market guards, spoke accounting, flash loan, controller-pool consistency. |
+Controller rules use summaries for some pool, oracle, token, and external calls. A result that relies on a summary is conditional on that summary's correctness. Controller valuation rules assume an accepted price unless the rule explicitly models price failure.
 
-Health rules (`certora/controller/spec/health_rules.rs`) use a ghost variable to track whether a solvency gate ran, and skolemize the reserve being checked so a rule can existentially quantify over "some position the account holds" instead of enumerating every asset. `health.conf` is in the reliable cloud tier below, so this pattern is cheap enough to run routinely.
+Loop bounds and fixture preconditions also limit the result. Arbitrarily long batches and accrual periods are not covered merely because bounded examples prove. Check these assumptions before treating a verdict as evidence for a protocol change.
 
-### Production boundary
+## Check and build the proof artifacts
 
-Production crates expose only `#[cfg(feature = "certora")]` hooks. Rule bodies, harnesses, and summary implementations live under `certora/`. Summary call sites use `apply_summary!` in production, because CVLR wraps the summarized function at its definition site.
-
-Controller proofs that summarize pool calls count as accounting evidence only after `pool/confs/summary-contract.conf` passes. This is the Aave-style lemma-before-main ordering the README prescribes: prove the pool summary, then rely on it in controller solvency.
-
-## WASM artifacts
-
-Production-deploy and Certora WASM share one tree under `artifacts/wasm/`. Conf files point their `files` field at the prebuilt `certora/*.wasm`, so the hosted prover skips `stellar contract build`. You rebuild locally, then submit.
-
-| Path | Built by | Used for |
-| --- | --- | --- |
-| `deploy/pool.wasm`, `deploy/controller.wasm` | `make deploy-artifacts` | Mainnet deploy and upgrades |
-| `certora/common.wasm`, `certora/pool.wasm`, `certora/controller.wasm` | `make certora-wasm` | All Certora conf `files` entries |
-
-```bash
-make wasm-artifacts          # both deploy + certora
-make certora-wasm            # prover only (rebuild after contract/spec changes)
-```
-
-`make certora-wasm` builds with `stellar contract build --optimize=false`. The Stellar WASM optimizer can emit bytecode that passes `wasm-validate` but trips a Certora internal error on large controller builds:
-
-```text
-Inconsistent ref stack sizes in preds ... FunctionIndex_294
-```
-
-A stale or optimized artifact reproduces that error and cascades into spurious `Violated` sanity rules. Re-run `make certora-wasm` and submit the fresh artifact. Mainnet deploy still uses the optimized WASM from `make deploy-artifacts`.
-
-## Running the prover
-
-### Local checks
-
-These run `cargo check` and the alignment scripts. They do not invoke the SMT prover.
+Run commands from the repository root. The local compilation checks do not invoke the SMT prover:
 
 ```bash
 ./certora/compile_all.sh
-./certora/compile_all.sh --wasm   # also builds + checks certora WASM
 ```
 
-`compile_all.sh` checks every `certora` feature path, then runs `check_orphans.py` (conf ↔ `#[rule]` alignment) and `check_invariant_coverage.py` (`INVARIANTS.md` ↔ spec modules). Treat these as the spec-hygiene gate.
+The script checks the four `certora` feature paths and their focused variants. It also checks rule/configuration alignment and the mapping from configurations to focused WASM artifacts.
 
-### Hosted prover profiles
+Build and verify artifacts before submitting proofs:
+
+```bash
+./certora/compile_all.sh --wasm
+```
+
+This adds `make certora-wasm` and the artifact-integrity checker. To rebuild only the prover artifacts and check their provenance:
+
+```bash
+make certora-wasm
+python3 certora/scripts/check_wasm_artifacts.py
+```
+
+Focused WASM lives under `artifacts/wasm/certora/`. Each artifact includes a focused rule module and preserves function names; the build disables the Stellar optimizer. The manifest binds artifacts to their source fingerprints and feature sets.
+
+Rebuild after changing contracts, rules, fixtures, summaries, or relevant dependencies. Deployment artifacts under `artifacts/wasm/deploy/` serve a different purpose and cannot replace focused prover artifacts.
+
+## Select a proof profile
+
+Profiles in `certora/profiles.json` group configurations by purpose. List or inspect them before running a campaign:
 
 ```bash
 ./certora/scripts/run_profile.py --list
-./certora/scripts/run-all.sh sanity
-./certora/scripts/run_profile.py fast
-./certora/scripts/run_profile.py core
-./certora/scripts/run_profile.py critical
-./certora/scripts/run_profile.py heavy
+./certora/scripts/run_profile.py sanity --dry-run
 ```
 
-| Profile | Purpose |
+| Profile | Scope |
 | --- | --- |
-| `sanity` | Reachability and non-vacuity smoke. 14 reachability rules. CI runs this on manual dispatch. |
-| `fast` | Stable subset: math, rates, pool integrity, light controller safety. |
-| `core` | Audit set: summaries, solvency, liquidation, strategy, boundary, consistency. |
-| `critical` | Highest-signal accounting and safety proofs. |
-| `heavy` | Expensive targeted configs (parallel-friendly). |
+| `sanity` | Reachability witnesses, including witnesses for rejection-rule fixtures. |
+| `fast` | Arithmetic, rates, valuation, and lighter safety properties. |
+| `core` | Stateful solvency, liquidation, strategy, pool accounting, and price-system rules. |
+| `heavy` | Selected rules with larger proof budgets. |
+| `flash-position` | Focused flash-position success, rejection, and reachability rules. |
 | `manual` | `core` plus `heavy`. |
-| `all` | `fast` plus `core` plus `heavy`. |
+| `all` | `sanity`, `fast`, `core`, and `heavy`. |
 
-Extra prover flags pass through after `--`:
+Start with the relevant reachability checks, then run the rules that cover the changed behavior. Profile names describe selection, not completion time or proof status.
 
-```bash
-./certora/scripts/run_profile.py fast -- --rule hf_safe_after_borrow
-```
+## Run the prover
 
-### CI
-
-[`.github/workflows/certora-verification.yml`](https://github.com/XOXNO/rs-lending-xlm/blob/main/.github/workflows/certora-verification.yml) runs the `sanity` profile (14 reachability rules, one per matrix job) on `workflow_dispatch`. PR confidence comes from the separate `ci.yml` and `fuzz.yml` workflows; this one runs on demand and requires the `CERTORAKEY` repository secret.
-
-## Cloud readiness tiers
-
-Config syntax for all confs is valid (orphan and coverage checks pass). Runtime behavior in Certora cloud splits into three tiers. Heavier confs bundle many rules under `global_timeout: 7200`, which multiplies SMT work, so a job sitting at 100% for hours is timeout pressure rather than a hung portal.
-
-| Tier | Confs | Expectation |
-| --- | --- | --- |
-| **A — reliable** | `common/math`, `flash_loan`, `health`, `indexes`, `positions`, `oracle`, `tolerance-math`, `liquidation-light` | Usually complete within 30–60 min. |
-| **B — may timeout** | `common/rates`, `math`, `interest`, `spoke`, `liquidation`, `strategy`, `market-guard`, `controller-pool-consistency-light`, `pool/integrity`, `summary-contract`, `additivity` | Run individually; 1–2 h jobs. |
-| **C — heavy / often stuck** | `solvency-*` and `boundary-*` split bundles, the confs in the `heavy` profile, `no-collateral-no-debt` | Use `--rule <one>` per invocation; expect multi-hour runs. |
-
-For Tier B and C, submit one rule per job:
+Hosted execution requires the Certora CLI and a `CERTORAKEY` environment variable. After building and checking the artifacts, submit a profile and wait for results:
 
 ```bash
-certoraSorobanProver solvency-borrow.conf --rule ltv_borrow_bound_enforced
-certoraSorobanProver boundary-math.conf   --rule mul_at_max_i128
+./certora/scripts/run_profile.py sanity -- --wait_for_results ALL
 ```
 
-Run the `sanity` rules (14 reachability checks) before `fast` or `core`.
+Extra arguments after `--` reach every configuration in the profile. Run a single rule from its own configuration rather than passing that rule name to an entire profile:
 
-## Config policy
-
-- `rule_sanity: "basic"` by default. Heavy configs may use `"none"` when paired with a basic-sanity config for the same rule family.
-- `independent_satisfy: true` on all configs.
-- `loop_iter`: `1` for light math, `2` for boundary, `3` for state rules.
-- `precise_bitwise_ops: true` only for math and boundary configs.
-- EVM-only options (`multi_assert_check`, `solc`, Gambit) are unused.
-- `-maxCommandCount` must exceed the rule's expanded command count, or the job errors (`expanded to too many commands: N > limit`). Controller state confs set `2000000`; raise it (never lower) when a sanity rule trips the cap.
-
-### Timeout strategy
-
-Rules that run full position, strategy, or solvency paths can hit the `global_timeout` hard stop rather than the SMT `smt_timeout`. The provisioning levers across confs:
-
-- `-maxCommandCount` ≥ `2000000` on every state and oracle conf. The prover default of `1000000` sits below what a single position-mutation sanity rule expands to. Pure fixed-point math confs (`common/math`, `controller/math`, `tolerance-math`) stay lower.
-- `-splitParallel true` on every conf with `global_timeout: 7200`.
-- Eager splitting (`-smt_initialSplitDepth 5 -depth 15`) on confs observed to hard-stop or run long: `health`, `market-guard`, `strategy`, `solvency-roundtrip`, `spoke`, `interest`, `liquidation`, `liquidation-light`, `health-gated`.
-
-The escape hatch matches the lever the Certora and Blend pool confs use on their hardest status rules:
-
-```json
-"prover_args": [
-    "-maxBlockCount 500000",
-    "-maxCommandCount 2000000",
-    "-splitParallel true",
-    "-smt_initialSplitDepth 5",
-    "-depth 15"
-]
+```bash
+cd certora/common/confs
+certoraSorobanProver math.conf --rule ray_mul_identity_native --wait_for_results ALL
 ```
 
-If a conf still hard-stops, run it one rule at a time and summarize the nonlinear hotspot (the kinked interest-rate model) instead of only raising the timeout.
+A local prover installation needs a compatible Java runtime, Certora CLI dependencies, and the local prover binaries. From the repository root:
 
-## Launch acceptance criteria
+```bash
+./certora/scripts/run_profile.py sanity --local
+```
 
-[`SCF_BUILD_ARCHITECTURE.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md) §14 (Verification Surface) lists the baseline local evidence and the Certora coverage expected before mainnet launch. ADR 0009 gates public unpause on this matrix running against the target commit with results recorded, alongside the rest of the launch checklist: audit findings closed or accepted, 14 consecutive testnet days without unresolved P0/P1 incidents, governance ownership of the controller and pool, the mainnet timelock delay set, proposer/executor/canceller roles assigned, monitoring live, and a testnet pause drill.
+Use the repository Certora guide for local installation, resource settings, and troubleshooting. Increasing a timeout alone does not resolve a missing model, an unreachable fixture, or an invalid assumption.
 
-Baseline local evidence (§14):
+## Interpret results and sanity checks
 
-| Command | Scope |
-| --- | --- |
-| `cargo fmt --check` | Workspace formatting |
-| `cargo test --workspace` | Workspace unit tests |
-| `make test` | Soroban integration harness |
-| `make test-pool` | Pool unit tests |
-| `cargo check -p common --features certora` | Certora common harness |
-| `cargo check -p pool --features certora --no-default-features` | Certora pool harness |
-| `cargo check -p controller --features certora --no-default-features` | Certora controller harness |
-| `cargo test --manifest-path services/keeper/Cargo.toml` | Keeper workspace tests |
-| `cargo check --manifest-path tests/fuzz/Cargo.toml --bin pool_native` | Fuzz harness build gate |
+Universal assertions and reachability witnesses answer different questions. An assertion checks a property across the modeled inputs; a satisfy witness shows that a path can complete. A witness does not prove the corresponding universal property.
 
-Certora coverage expected before launch: math, pool accounting, controller risk, oracle rules, liquidation, flash loan, and strategy/controller-pool-consistency profiles, plus fuzz builds and replay logs, coverage reports for controller and pool critical paths, and static-analysis reports (Scout and other release-gating checks). A check counts as passed only if it ran against the current tree and its output was reviewed.
+The configurations use `rule_sanity: advanced` for assertion rules. On the Sunbeam WASM flow, `basic` does not run the vacuity check. Satisfy rules use `none` because the witness itself demonstrates reachability.
 
-## Learning resources
+Rejection rules also use `none`: a rule that succeeds only by reverting has no successful exit for the ordinary vacuity check. These rules require a companion witness that shows the fixture can complete. `check_orphans.py` enforces the configured witness relationship.
 
-- [Sunbeam docs](https://docs.certora.com/en/latest/docs/sunbeam/index.html) and [tutorials](https://certora-sunbeam-tutorials.readthedocs-hosted.com/en/latest/)
-- [Certora user guide](https://docs.certora.com/en/latest/docs/user-guide/index.html)
-- [Aave V3 certora](https://github.com/Certora/aave-v3-origin/tree/main/certora) for the solvency README pattern and the lemma-to-main split
+For each result, record the source revision, artifact identity, configuration, rule, verdict, and report. Review assumptions and any counterexample. Distinguish a property violation from a loop-unwind failure, timeout, or prover transformation error before changing production code or weakening a rule.
 
-## See also
+## CI coverage
 
-- [[Testing and Quality]]: the unit, integration, fuzz, and property layers, and the workspace verification bar.
-- [[Protocol Invariants]]: the invariant inventory each spec module maps back to.
-- [[Security]]: the safety properties and threat model these proofs support.
-- [[Architecture Decisions]]: the design rationale behind the verified behavior.
+The local prover workflow runs on matching changes to formal rules, shared code, contract source, or the root Cargo manifests. It runs a selected regression set, reports timeouts as warnings, and can skip proof execution when the runner lacks the local prover installation. A green workflow therefore requires inspection of its summary before it counts as proof evidence.
 
+Hosted workflows run on manual dispatch. `certora-verification.yml` uses the sanity profile when its profile input is empty; selecting a profile creates one job per configuration and rule. These jobs wait for results and record verdicts and report links. No complete hosted profile runs automatically on every pull request.
+
+## Sources and related pages
+
+- [Certora guide](https://github.com/XOXNO/rs-lending-xlm/blob/main/certora/README.md), [profiles](https://github.com/XOXNO/rs-lending-xlm/blob/main/certora/profiles.json), and [local checks](https://github.com/XOXNO/rs-lending-xlm/blob/main/certora/compile_all.sh).
+- [Local prover workflow](https://github.com/XOXNO/rs-lending-xlm/blob/main/.github/workflows/certora-local.yml) and [hosted prover workflow](https://github.com/XOXNO/rs-lending-xlm/blob/main/.github/workflows/certora-verification.yml).
+- [[Protocol Invariants]] and [[Security]] describe the properties and trust boundaries that proof evidence supports.

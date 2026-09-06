@@ -1,123 +1,60 @@
 # Architecture Overview
 
-How XOXNO Lending is split across three contracts, who calls what, and where the ownership boundaries sit.
+XOXNO Lending connects suppliers and borrowers through lending markets. Markets hold liquidity and track balances; accounts hold collateral and debt under a spoke's risk rules.
 
-XOXNO Lending is a multi-asset lending protocol for Stellar Soroban. It runs on three production contracts with a strict ownership chain: governance owns the controller, and the controller owns one central pool. Each contract has one job, and each boundary between them is enforced in code.
+## Markets and hubs
 
-> The protocol is pre-audit. Treat the contracts as unaudited until a published report says otherwise.
+A **market** is identified by a hub ID and a token address. It has its own recorded cash, supply and debt shares, interest indexes, revenue, and interest-rate parameters. A **hub** groups these market identities.
 
-## Three contracts, three jobs
+The same token can appear in more than one hub. Those markets have separate accounting, so borrowing and bad-debt losses belong to the affected market. All markets use one central pool contract for custody. Listings of the same token therefore share its physical token balance and exposure to that token contract.
 
-A monolithic lending contract would mix protocol administration, account risk, and token custody into one upgrade surface and one state machine. XOXNO Lending splits those concerns:
+Suppliers earn interest through the market's supply index. Borrowers accrue interest through its borrow index. Withdrawals and borrowing require available market cash; an account's healthy collateral balance does not guarantee immediate liquidity.
 
-| Contract | Owns | Source |
-| --- | --- | --- |
-| Governance | Admin input validation, timelock scheduling, immediate pause | [contracts/governance/src](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/governance/src) |
-| Controller | Account state, spoke configuration, oracle policy, risk checks, liquidation, flash loans, strategies | [contracts/controller/src](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src) |
-| Central pool | Token custody, per-market accounting, indexes, reserves, revenue, rate updates | [contracts/pool/src](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src) |
+## Spokes and risk rules
 
-Markets are keyed by `HubAssetKey { hub_id, asset }`, not by separate pool contracts. The `hub_id` lets the same token be listed as an independent market on more than one hub, each with its own indexes, cash, debt, and bad-debt socialization; the deployed config currently lists only `hub_id = 1`. Storage keys carry this: `PoolKey::Params(HubAssetKey)` holds a market's interest-rate model, and `PoolKey::State(HubAssetKey)` holds its indexes and totals. One pool call can process a batch that touches several hub-asset markets while keeping each market's accounting row independent.
+A **spoke** defines which hub-asset markets an account can use and the rules for each listing. These include collateral and borrowing permissions, loan-to-value (LTV), liquidation thresholds, fees, supply and borrow caps, and restrictions on entry, exit, or seizure.
 
-## Hubs and spokes
+Spokes can list the same market with different risk parameters while sharing that market's liquidity and indexes. Different spoke rules do not create separate cash balances or separate bad-debt protection within the shared market.
 
-A hub-asset market is one accounting unit. Risk configuration is separate: every account belongs to a spoke (`spoke_id >= 1`). Each spoke keeps its own `SpokeAsset(spoke_id, HubAssetKey)` row with the account-facing risk terms for that market — LTV, liquidation threshold, supply and borrow caps, and `paused`/`frozen` flags — plus a spoke-wide liquidation bonus curve on the spoke's own config. This lets two spokes offer the same underlying hub-asset market under different risk terms, or wind one spoke's listing down without touching the market itself. See [ADR 0011](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0011-pause-and-freeze-matrix.md) and [ADR 0012](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0012-per-spoke-liquidation-curve.md).
+An account is bound to its spoke when created. Its spoke cannot be changed by passing another ID in a later transaction. Some risk values are stored with positions, so a listing update does not automatically replace every held position's risk values. [[Health Factor and Collateral]] explains how those values affect borrowing and health.
 
-## System topology
+## Accounts and ownership
+
+An **account** groups supply positions and debt positions. A position is the account's balance in one market on one side: supply or debt. An account can hold several assets within the configured position limits.
+
+Each account has a position NFT that determines its owner. Transferring the NFT transfers control of the entire lending account, including collateral and debt. Delegated management also requires an active protocol-approved manager and a grant from the account owner. See [[Managing Positions]] before transferring or delegating an account.
+
+## Contract responsibilities
+
+The controller coordinates lending actions. The pool holds tokens and maintains market books. Governance administers the system, and a separate price aggregator supplies validated prices.
 
 ```mermaid
-flowchart TB
-    User["User / integrator"]
-    GovOwner["Governance owner"]
-    Proposer["PROPOSER role"]
-    Executor["EXECUTOR role"]
-    Canceller["CANCELLER role"]
-    Keeper["Keeper (permissionless)"]
-    RevenueCaller["Revenue caller (permissionless)"]
-
-    subgraph Protocol["Protocol contracts"]
-        Governance["Governance"]
-        Controller["Controller"]
-        Pool["Central pool<br/>hub+asset-keyed markets"]
-    end
-
-    subgraph External["External contracts"]
-        Token["SAC / SEP-41 token contracts"]
-        Reflector["Reflector oracle contracts"]
-        RedStone["RedStone price-feed contracts"]
-        XoxnoOracle["XOXNO oracle adapter (first-party)"]
-        Router["Aggregator router"]
-        Accumulator["Revenue accumulator"]
-    end
-
-    User -->|"supply, borrow, repay, withdraw, liquidate, flash_loan, strategies"| Controller
-    GovOwner -->|"deploy controller, pause, unpause, ownership"| Governance
-    Proposer -->|"propose(op)"| Governance
-    Executor -->|"execute / execute_self ready ops"| Governance
-    Canceller -->|"cancel pending ops"| Governance
-    Governance ==>|"timelocked owner calls"| Controller
-    Keeper -->|"update_indexes, update_account_threshold, clean_bad_debt, TTL renewal"| Controller
-    RevenueCaller -->|"claim_revenue, add_rewards"| Controller
-
-    Controller ==>|"owner-gated calls"| Pool
-
-    Controller --> Reflector
-    Controller --> RedStone
-    Controller --> XoxnoOracle
-    Controller --> Router
-    Controller --> Token
-    Pool --> Token
-    Controller --> Accumulator
+flowchart LR
+    User[Account owner or integrator] --> Controller
+    Governance -->|administration| Controller
+    Governance -->|source configuration| Prices[Price aggregator]
+    Controller -->|ownership lookup| NFT[Position NFT]
+    Controller -->|valuation| Prices
+    Controller -->|accounting and settlement| Pool[Central pool]
+    Controller -->|strategy swaps| Router[Swap aggregator]
+    Pool --> Tokens[Token contracts]
+    Prices --> Sources[Price sources]
 ```
 
-## Who calls what
+| Component | Responsibility |
+| --- | --- |
+| [[Controller]] | Account authorization, risk checks, position actions, liquidation, and strategies |
+| [[Central Pool]] | Token custody, market cash, shares, indexes, and revenue |
+| [[Governance and Timelock]] | Typed administrative proposals, delayed execution, roles, and restricted immediate actions |
+| Position NFT | Account ownership, transfers, and NFT approvals |
+| [[Oracle System]] | Validated prices from configured sources and dependencies |
+| Swap aggregator | Route execution and route-level fees and output limits |
+| [[Vault Integration]] | Supply-only lending accounts for DeFindex vaults |
 
-The call graph runs one direction:
+The repository's deployment helpers set governance as controller and price-aggregator owner, and the controller as pool and NFT authority. Controller ownership can be transferred. The swap aggregator and XOXNO oracle have separately configured owners; their addresses alone do not establish shared governance or a timelock.
 
-- Users, liquidators, and integrators call the controller for `supply`, `borrow`, `repay`, `withdraw`, `liquidate`, `flash_loan`, and the leverage strategies (`multiply`, `swap_debt`, `swap_collateral`, `repay_debt_with_collateral`).
-- Governance owns the controller. A single `propose(proposer, op, salt)` entrypoint schedules any admin change as a typed `AdminOperation`; it runs only after the timelock delay, through `execute` for controller-targeted operations or `execute_self` for governance's own settings (role grants, delay updates, upgrades, ownership transfer). Emergency `pause` and `unpause` stay immediate.
-- The controller calls the central pool over the typed `LiquidityPoolInterface`, reads prices from Reflector, RedStone, and the first-party XOXNO oracle adapter, calls the aggregator router for strategy swaps, and moves tokens.
-- The central pool does hub-asset-scoped accounting and token custody for requests the controller authorizes. It calls no oracle, router, governance, or other pool.
+## Risk boundaries
 
-The controller is the single user-facing risk authority. The pool is the single custody surface.
+Collateral, interest, liquidation, and supplier losses follow the configured markets and account rules. Shared custody also creates shared exposure to pool code and authorized upgrades. Prices, external contracts, token behavior, and storage availability remain trust and availability boundaries.
 
-## Role actors
-
-The controller defines no roles of its own. Every admin action on it is owner-gated (`#[only_owner]`, and the owner is governance); every other maintenance entrypoint listed below is open to any authorized caller — there is no `KEEPER`, `REVENUE`, or on-chain `ORACLE` role on the controller.
-
-| Actor | Where | What it does |
-| --- | --- | --- |
-| Users / liquidators / integrators | Controller entrypoints | Supply, borrow, repay, withdraw, liquidate, flash loans, strategies |
-| Governance owner | Governance, not a role | Deploys the controller; immediate pause/unpause; accepts ownership transfer |
-| `PROPOSER` | Governance role | Schedules any `AdminOperation` through `propose`; each operation's inputs are validated before it queues |
-| `EXECUTOR` | Governance role | Runs a `Ready` operation through `execute` or `execute_self` when an explicit executor is passed |
-| `CANCELLER` | Governance role | Cancels a pending operation |
-| `ORACLE` | Governance role | Granted to the owner by default; used only by test-only immediate oracle forwarders excluded from the release build. Production oracle changes go through `PROPOSER` like any other admin change |
-| Keeper (off-chain) | Not a role — calls open controller entrypoints | `update_indexes`, `update_account_threshold`, `clean_bad_debt`, plus the off-chain `ExtendFootprintTtl` keepalive |
-| Revenue caller (off-chain) | Not a role — calls open controller entrypoints | `claim_revenue`, `add_rewards`; funds route to the configured accumulator, not to the caller |
-
-The on-chain `renew_account` TTL keepalive is caller-auth gated to the account owner. The off-chain `ExtendFootprintTtl` keepalive the keeper service runs needs no on-chain role — any wallet with XLM for fees can keep storage alive.
-
-There used to be an `ORACLE`-gated `disable_token_oracle` admin op that could brick a market's pricing outright. It was removed. Winding a risky listing down now goes through the per-spoke `paused` (blocks supply/borrow/withdraw/repay) and `frozen` (blocks new supply/borrow only) flags on `SpokeAssetConfig` instead, which contain exposure without making the asset unpriceable. See [ADR 0011](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0011-pause-and-freeze-matrix.md).
-
-## The ownership boundary
-
-The controller owns the central pool. Every pool endpoint that mutates accounting, runs maintenance, or upgrades the pool WASM is gated by `#[only_owner]`, where the owner is the controller. A user cannot reach pool state directly; liquidity accounting passes through controller risk and oracle checks first.
-
-[ADR 0001](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0001-controller-pool-ownership-boundary.md) records the one-central-pool decision and its accepted cost: the pool holds all listed token balances, so a pool-code bug has wider impact than a separate-pool deployment. Governance timelock plus immediate pause reduce admin risk; the controller still carries the user-facing risk logic that needs audit coverage.
-
-## Design model at a glance
-
-- Numeric domains: token-native at the token boundary, WAD for USD values and health factor, RAY for rates and indexes. See [[Accounting and Numeric Domains]].
-- Scaled balances: positions are stored in RAY against per-market indexes, and interest accrues by advancing one shared index per market. See [ADR 0002](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0002-per-side-scaled-balance-storage.md).
-- Oracle reads: price resolution is fail-closed everywhere, with no permissive mode. The distinction is which flows read a price at all — `borrow`, a debt-bearing `withdraw`, `liquidate`, and `clean_bad_debt` do; `supply`, `repay`, and a debt-free `withdraw` skip the oracle entirely. See [[Oracle System]].
-- Pause and freeze: a global pause blocks risk-increasing flows only, never exits or liquidations. Per-spoke `paused`/`frozen` flags contain a single-market incident. See [ADR 0011](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0011-pause-and-freeze-matrix.md) and [[Security]].
-- Flash loans: the pool settles by balance snapshot and post-repayment check. See [[Flash Loans and Strategies]].
-- Liquidation bonus: scales with how far underwater a position is, tuned per spoke via a three-parameter curve. See [ADR 0012](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0012-per-spoke-liquidation-curve.md) and [[Risk and Liquidations]].
-- Bad debt: unrecoverable residual debt is socialized through the pool's supply index, floored to a minimum. See [[Risk and Liquidations]].
-
-## See also
-
-- [[Controller]]
-- [[Central Pool]]
-- [[Governance and Timelock]]
-- [[Protocol Invariants]]
+Continue with [[Health Factor and Collateral]]. For contract authority and custody details, use the [architecture reference](https://github.com/XOXNO/rs-lending-xlm/blob/main/docs/reference/architecture.md).

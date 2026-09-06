@@ -1,118 +1,60 @@
 # Oracle System
 
-How the protocol prices assets through two independent providers, cross-checks them against a tolerance band, and decides per flow whether a price read happens at all.
+The price aggregator supplies USD valuations for lending. It is a separate, governance-owned contract: the controller requests prices, then uses them to value collateral and debt. A price required for solvency must be usable; unavailable or unsafe prices stop that operation.
 
-Every solvency-relevant operation depends on price honesty: borrow, withdraw with debt, liquidation, and account-threshold migration. A stale, wrong, or manipulated price can create bad debt or a wrongful liquidation. Each asset resolves through one or two independent providers, cross-checked against a per-market tolerance band, with oracle exposure decided per flow rather than by a runtime switch.
+Pricing is configured by token address, shared across hubs and spokes. Named reference keys support intermediate values such as a quote asset or benchmark. Spokes set their own risk parameters but do not override token prices. See [[Architecture Overview]] for contract responsibilities and [[Risk and Liquidations]] for how valuations affect borrowing and liquidation.
 
-Source of record: [ADR 0003](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0003-oracle-dual-source-with-tolerance-bands.md) (price resolution) and [ADR 0004](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0004-cache-permissiveness-policy.md) (which flows read a price at all). Implementation: [`contracts/controller/src/oracle/`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/oracle).
+An asset price can come from direct feeds, a factor multiplied by another price, or an LP valuation. A configured two-source price requires both sources to be usable and agree within tolerance; it never falls back to a surviving leg. Accepted prices must also pass freshness and sanity checks. See [[Oracle Configuration]] for providers, composition, smoothing, independence, and listing constraints.
 
-## Resolution overview
+## Which operations need prices
 
-Prices resolve through `oracle::token_price` ([`contracts/controller/src/oracle/price.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/oracle/price.rs)), normalized to USD WAD. Each market declares a `MarketOracleConfig` carrying a `strategy`, a `primary` source, an optional `anchor` source, sanity bounds, and a tolerance band.
+Oracle exposure follows the operation's valuation requirements. Skipping a price read does not waive authentication, pause policy, liquidity constraints, or other transaction checks.
 
-```text
-read primary (+ anchor)  ->  tolerance band check  ->  sanity bounds  ->  USD WAD price
-```
-
-## Providers
-
-Three interchangeable providers ship today. Any can be the `primary` or the `anchor`. Definitions live in [`contracts/controller/src/oracle/providers/`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/oracle/providers).
-
-| Provider | Kind | Read modes | USD base requirement | Staleness bound |
-| --- | --- | --- | --- | --- |
-| Reflector | `ReflectorSep40` (SEP-40) | `Spot` or `Twap(records)` | Must read a USD base (`base() == USD`), else `InvalidOracleBase` | Market-level `max_price_stale_seconds` |
-| RedStone | `RedStonePriceFeed` (pull-based, by `feed_id`) | spot | USD-denominated by construction | Per-source `max_stale_seconds`, fixed `REDSTONE_DECIMALS` |
-| Xoxno | `XoxnoPriceFeed` (first-party adapter, by `feed_id`) | spot | USD-denominated by construction | Per-source `max_stale_seconds`, decimals probed from the adapter's SEP-40 `decimals()` at listing |
-
-Reflector aggregates CEX feeds and derives DEX feeds, read as spot or as a TWAP over a requested record count (at most `MAX_TWAP_RECORDS` = 12, requiring sufficient non-empty history). RedStone is a pull-based feed identified by a `feed_id`, carrying its own staleness bound and dual publish/write timestamps. Xoxno is the protocol's own [`xoxno-oracle-adapter`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/xoxno-oracle-adapter) — a self-hosted, N-of-M-signed contract serving the RedStone wire shape — listed under its own variant so it counts as an independent provider next to both external ones; see [[Security]] for its trust model.
-
-## Strategies
-
-Each market sets its strategy through `OracleStrategy`:
-
-| Strategy | Behavior |
+| Flow | Price requirement |
 | --- | --- |
-| `Single` | Uses the primary source with no cross-check. |
-| `PrimaryWithAnchor` | Reads both sources and cross-checks them against the tolerance band. |
+| Supply | Conditional: updating an existing collateral position's liquidation terms can require a strict portfolio valuation when the account has debt. |
+| Repay | No controller oracle valuation. |
+| Borrow | Strict valuation of the supply and debt portfolio. |
+| Withdraw with no debt | No solvency price read. |
+| Withdraw with debt | Strict account valuation; a liquidation-parameter refresh can also require an earlier valuation. |
+| Liquidate, bad-debt cleanup, and forced socialization | Strict portfolio valuation. |
+| Multiply, swap collateral, swap debt, and repay with collateral | Strict upfront portfolio and action-token prices, including routes that finish debt-free. |
+| Flash position | Strict upfront prices for the portfolio, debt tokens, and declared collateral tokens. |
+| Blend migration | Strict upfront prices for the portfolio, declared withdrawn tokens, and tokens covered by debt caps. |
+| Plain flash loan | No controller oracle valuation; the receiver's callback can impose its own dependencies. |
+| LTV-only account-threshold refresh | No price read. |
+| Full account-threshold refresh | Strict portfolio valuation for each account processed, including debt-free accounts; missing metadata, empty supply, or unresolved ownership are skipped. |
 
-### Diversity rules for `PrimaryWithAnchor`
+Supply's conditional read occurs when a refreshed tuple lowers the liquidation threshold or fee, or raises the liquidation bonus, while debt exists. The controller prices a hypothetical account to decide whether those terms can be adopted at health factor at least 1.05. It does this before crediting the new deposit to that position. An oracle failure can therefore block a supply that would otherwise improve solvency.
 
-`validate_oracle_config_shape` enforces two rules on a `PrimaryWithAnchor` pair.
+An oracle outage does not by itself block an ordinary repayment or a debt-free withdrawal. It can block liquidation or a collateral-funded repayment. Strict portfolio reads request all position-token prices, including collateral with zero LTV or zero liquidation threshold. Strategy finalization reuses the invocation's cached prices; reaching a debt-free result does not undo its upfront oracle dependency. See [[Flash Loans and Strategies]] for each route and [[Central Pool]] for cash constraints.
 
-Primary and anchor must not read the same feed, compared by feed identity (provider, contract, asset/feed key) and ignoring policy-only fields such as `max_stale_seconds`, else `GenericError::InvalidExchangeSrc`. RedStone and Xoxno share a wire ABI, so the same `(contract, feed_id)` pair counts as the same feed across the two variant names. This check always applies.
+## Strict reads and diagnostic quotes
 
-In production builds (`not(feature = "testing")`), the pair must also cross providers — any two of Reflector, RedStone, and Xoxno. That puts the two sources behind independent trust boundaries, so one provider's failure moves only one side and trips the deviation check instead of both prices sliding together. A same-provider pair, such as Reflector spot against Reflector TWAP, shares one trust boundary and fails this rule. The pair must also never share a contract address across variants: the dual-ABI Xoxno adapter listed once as a Reflector-shaped source and once as a Xoxno source would be one aggregation state posing as two opinions.
+The aggregator exposes separate interfaces for consuming prices and inspecting problems:
 
-Production also requires a non-spot (TWAP) Reflector primary when an anchor is present; a spot primary paired with an anchor reverts `GenericError::SpotOnlyNotProductionSafe`. RedStone and Xoxno always read spot, so they can only sit on the anchor leg of a production `PrimaryWithAnchor` pair, never the primary.
-
-### Sanity-band guardrail for `Single` markets
-
-A `Single` market has no second source to cross-check against, so its listing-time sanity band is the only defense against a bad price. `validate_single_source_sanity_band` caps that band, measured as the midpoint-relative half-width `(max_wad − min_wad) / (max_wad + min_wad)`, at `MAX_SINGLE_SOURCE_SANITY_BAND_BPS` = 1000 (10%). Wider bands revert `OracleError::SanityBandTooWideForSingleSource` at listing time.
-
-This applies regardless of read mode: a `Single` market can use a spot Reflector, RedStone, or Xoxno primary as long as its band is tight. That's what makes single-source listings viable for slow-moving RWA feeds (e.g. NAV prices), where a TWAP would smooth nothing new. `PrimaryWithAnchor` markets are exempt from this cap: the anchor's tolerance check at read time is their second opinion.
-
-## Tolerance band and final-price selection
-
-Each market stores one `OraclePriceFluctuation { upper_ratio_bps, lower_ratio_bps }`, built from a single `tolerance_bps` input by `validate_and_calculate_tolerances`, which enforces `MIN_TOLERANCE`/`MAX_TOLERANCE` (150–2,500 BPS, i.e. 1.5%–25%).
-
-Under `PrimaryWithAnchor`, an anchor is mandatory at listing time — a `PrimaryWithAnchor` config with no anchor is rejected before it can be stored, so there is no runtime "missing anchor" case. With both prices in hand, `tolerance::calculate_final_price` computes the primary/anchor ratio in BPS:
-
-- Inside the band, return the midpoint of the two prices.
-- Outside the band, revert `OracleError::UnsafePriceNotAllowed`.
-
-There is no permissive fallback: a `PrimaryWithAnchor` read either blends within the band or reverts, never quietly falls back to one side. Under `Single`, the primary price is returned directly, gated by the sanity-band guardrail above instead of a cross-check.
-
-## Oracle exposure by flow
-
-Price resolution itself (ADR 0003) is uniformly fail-closed — `token_price` never returns a degraded price, and no runtime switch loosens that. The remaining design question is which flows call it at all, and ADR 0004 answers it structurally, at the call site, rather than through a policy value threaded through the transaction:
-
-- A flow that cannot increase risk and doesn't need a live valuation skips the oracle entirely. `repay` never prices anything. A debt-free `withdraw` skips the post-pool risk gate outright, so a user can always exit a position that owes nothing, even during an oracle outage.
-- A flow whose outcome depends on solvency calls `calculate_account_risk_totals`, which resolves every priced position through the strict, fail-closed path: `borrow`, a debt-bearing `withdraw`, `liquidate`, `clean_bad_debt`, and any strategy leg that leaves the account with debt.
-- Views that resolve a price use the same strict path as mutations, and shouldn't be read as proof that a following mutation will succeed — a mutation re-evaluates state at its own ledger.
-
-| Flow | Reads the oracle? |
+| Interface | Failure behavior |
 | --- | --- |
-| `supply` | No |
-| `borrow` | Yes — fail-closed |
-| `withdraw` without debt | No |
-| `withdraw` with debt | Yes — fail-closed |
-| `repay` | No |
-| `liquidate` / `clean_bad_debt` | Yes — fail-closed |
-| strategy flows | Yes, if the resulting account carries debt |
-| price-resolving views | Yes — fail-closed |
+| `prices(keys)` | Reverts if any requested key cannot produce a usable price. This is the controller's lending-price path. |
+| `price_spread(key)` | Requires a usable price, then returns the lower and higher configured leg values. |
+| `quotes(keys)` | Returns per-key status, including validity, staleness, deviation, available leg values, and an error code. An unusable key need not revert the whole quote request. |
 
-An earlier design threaded a runtime `OraclePolicy` enum (`RiskIncreasing` / `RiskDecreasing` / `Repay` / `Liquidation` / `View`) through the cache, with permissive variants that could accept a stale or out-of-band price on specific flows. That type is gone: price resolution has one fail-closed path with no permissive variant, and the flow-level distinction now lives entirely in whether a code path calls price resolution, not in a value passed into it. Providers are still read without `try_` — a provider trap propagates and reverts the transaction, and a risk-bearing flow never substitutes a single source for a failed one.
+Provider read failures are caught where supported and represented as unusable observations. A diagnostic response can therefore explain a failure without admitting its price into lending. Integrations must inspect `valid`; a displayed midpoint or surviving leg is not permission to borrow or liquidate. Host-level failures and resource exhaustion can still abort a quote request.
 
-## Unconditional gates
+Detailed market-index views use diagnostic quotes. Views that calculate USD balances, health, or liquidation plans use strict prices for the positions they value; health and liquidatability views can skip pricing when no debt exists. Neither kind reserves a price or guarantees a subsequent transaction: the mutation evaluates its own state and ledger time.
 
-These apply on every read, with no flow-level exception:
+## Trust and availability
 
-| Gate | Behavior |
-| --- | --- |
-| Clock-skew | `observation::check_not_future_at` rejects a feed timestamp more than `MAX_FUTURE_SKEW_SECONDS` (60s, future side only) ahead of the ledger clock with `OracleError::PriceFeedStale`. |
-| Positive price | A non-positive price reverts with `InvalidPrice`. |
-| Configured market | An asset with no oracle entry reverts `PairNotActive` before pricing starts; the `pending_for` self-pointer sentinel reverts `OracleNotConfigured`. |
-| Sanity bounds | Every read rejects a final price outside `[min_sanity_price_wad, max_sanity_price_wad]`, or an unconfigured window, with `OracleError::SanityBoundViolated`. |
+A valid price means the configured checks passed. It does not prove the providers are honest or economically independent. Shared operators, exchanges, or explicitly shared dependencies can move both values together. Manipulation that stays within the configured bounds can also remain undetected.
 
-Past-side staleness is bounded per source and clamped to `[MIN_PRICE_STALE_SECONDS, MAX_PRICE_STALE_SECONDS]` (60s to 86,400s) at listing time.
+The XOXNO oracle has a separately administered signer set. Its quorum and freshness rules are another trust boundary, not a guarantee of an honest price. An accepted older aggregate can remain available until its freshness budget expires. [[Oracle Configuration]] explains signer aggregation and the duties of operators selecting feeds, classifications, and age budgets.
 
-## Per-spoke oracle override
+An outage can stop new risk and also block liquidations, leaving debt exposed while prices are unavailable. Strict failure behavior does not establish source honesty; see [[Security]] for the wider threat model and [[Health Factor and Collateral]] for how prices affect account health.
 
-A spoke normally prices a hub asset through the hub-level `MarketOracleConfig` above. A spoke can instead list its own override config for a specific hub asset (`SpokeAssetConfig.oracle_override`); when set, `Cache::cached_price_for` prices that spoke's position through the override instead of the token-rooted default. This lets a spoke run a different strategy, tolerance, or sanity band for the same underlying asset without touching every other spoke that lists it.
+## References
 
-## Listing-time validation
-
-Governance schedules oracle config through `propose(AdminOperation::ConfigureMarketOracle)` and `EditOracleTolerance`, which resolve and validate before scheduling controller `set_market_oracle_config`; the controller re-checks quote-market invariants at execution before persisting. Validation lives in `contracts/governance/src/validate/{oracle_config.rs, oracle_probe.rs, tolerance.rs}` and covers: strategy/anchor coherence, primary/anchor diversity, the production spot-primary rule, the `Single`-market sanity-band cap, token decimals, staleness and sanity bounds, and a live feed read per source. For a Reflector source: USD base, oracle decimals in `[1, 18]`, resolution bounds, a live `lastprice`, and TWAP history sufficiency. For a RedStone source: a staleness bound, the fixed 8-decimal RedStone width, and a live `read_price_data` validated on its package and write timestamps. For a Xoxno source: the same feed probe, except decimals are read live from the adapter's SEP-40 `decimals()` and stored. `EditOracleTolerance` re-validates only the tolerance input and does not re-probe sources. See [[Governance and Timelock]] for the schedule and execute flow.
-
-## Residual risks
-
-The cross-provider check defends against one provider failing. It does not catch a correlated failure that moves both providers the same way, such as a shared upstream exchange, nor a manipulation small enough to stay inside the tolerance band. Band widths and sanity bounds bound those residual risks rather than removing them. Selecting economically independent feeds and conservative bands stays an operator listing-time responsibility.
-
-> The protocol is pre-audit. Treat these guarantees as the design intent recorded in ADR 0003, ADR 0004, and the contract source, not as audited properties.
-
-## See also
-
-- [[Governance and Timelock]]
-- [[Risk and Liquidations]]
-- [[Protocol Invariants]]
-- [[Architecture Decisions]]
+- [[Oracle Configuration]]: source composition, admission checks, and operator controls.
+- [[Managing Positions]] and [[Risk and Liquidations]]: transaction rules and liquidation behavior.
+- [[Governance and Timelock]]: configuring prices and tightening sanity bands.
+- [Endpoint reference](https://github.com/XOXNO/rs-lending-xlm/blob/main/docs/reference/endpoints.md): price and quote interfaces.
+- [Error reference](https://github.com/XOXNO/rs-lending-xlm/blob/main/docs/reference/errors.md): failure identifiers.

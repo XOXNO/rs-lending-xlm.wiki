@@ -1,194 +1,119 @@
 # Testing and Quality
 
-This page describes the test layers that guard XOXNO Lending and the workspace checks every change must pass before review.
+Validation combines workspace tests, randomized scenarios, static checks, and live network exercises. Select checks that cover the changed behavior and record what each result establishes. [[Formal Verification]] describes the separate proof workflow.
 
-The protocol is pre-audit, so each change has to preserve invariants and carry verification evidence. The suite runs in layers: pure-math fuzzing at the bottom, contract-level unit and property tests in the middle, and live-testnet end-to-end exercises at the top. [[Formal Verification]] with Certora runs as a separate track.
+## Choose checks by scope
 
-Sources: [`CONTRIBUTING.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/CONTRIBUTING.md), [`tests/test-harness/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/test-harness/README.md), [`tests/fuzz/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/fuzz/README.md), [`tests/integration/README.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/integration/README.md), [`SCF_BUILD_ARCHITECTURE.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md) §14, and [ADR 0009](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0009-mainnet-launch-hardening-and-operational-control.md).
+Documentation changes need relevant formatting and link checks. Contract changes need linting, workspace tests, and focused regression coverage. Changes to arithmetic, authorization, accounting, risk, pricing, or strategies also need properties or adversarial cases that exercise the affected boundary.
 
-## The layers at a glance
-
-| Layer | Where | What it checks |
-| --- | --- | --- |
-| Function fuzzing | `tests/fuzz/fuzz_targets/{fp_math,rates_and_index,fp_ops}.rs` | Pure fixed-point math, rounding, overflow, rate and index transitions. Fast and cheap. |
-| Native pool fuzzing | `tests/fuzz/fuzz_targets/pool_native.rs` | Pool constructor, index update, rewards, views, reserve invariants without token-transfer setup. |
-| Protocol-flow fuzzing | `tests/fuzz/fuzz_targets/{flow_e2e,flow_strategy}.rs` | Byte-mutation op streams over multi-asset user flows, liquidations, flash-loan failure paths, strategy routes, rollback. |
-| Property tests (proptest) | `tests/test-harness/tests/fuzz/` | Randomized contract scenarios asserting named invariants over full controller and pool WASM. |
-| Unit and integration | `tests/test-harness/` (library `src/`, scenarios `tests/`) | In-process Soroban scenarios: positions, oracle, pool math, strategies, governance, meta. |
-| Live e2e | `tests/integration/` | Real Stellar testnet exercise via the `stellar` CLI, friendbot, and the XOXNO aggregator. |
-| Mutation testing | `contracts/`, `common/` (via `cargo-mutants`) | Checks that tests actually fail when production code is mutated. |
-| Coverage | `common/`, `contracts/`, `tests/test-harness/` (via `cargo-llvm-cov`) | Line coverage across controller, pool, and harness tests. |
-| Miri | `common/src/math/fp_core.rs` tests | Undefined-behavior checks for pure `i128` fixed-point helpers. |
-| Formal verification | `certora/` | SMT proofs of solvency, liquidation, oracle, and accounting invariants. See [[Formal Verification]]. |
-
-## In-process test harness
-
-`tests/test-harness/` carries most of the coverage. It deploys controller and pool WASM inside a `soroban-sdk` test `Env`, wires mock oracles and aggregators, and exposes a fluent API for supply, borrow, liquidation, and strategy flows. Build the contract WASM first with `make build`.
-
-```rust
-use test_harness::prelude::*;
-
-let mut t = LendingTest::new()
-    .standard_two_asset()   // builder extension from fixtures
-    .build();
-
-t.supply(ALICE, "USDC", 10_000.0);
-t.borrow(ALICE, "ETH", 1.0);
-```
-
-Scenarios group into one Cargo test binary per domain (`tests/<domain>/main.rs`):
-
-| `--test` | Coverage |
-| --- | --- |
-| `smoke_test` | Fast end-to-end sanity: supply, borrow, liquidate, interest, e-mode, revenue. |
-| `controller` | Positions, supply/borrow/repay/withdraw, liquidation, admin, e-mode, flash loan, keeper, views. |
-| `governance` | Admin-input validation on the governance forwarders: market creation, asset config, IRM, position limits, oracle config and tolerance probing. |
-| `oracle` | Tolerance bands, staleness, dual-source, TWAP, RedStone, Xoxno (incl. a real-adapter e2e), DEX USD repricing. |
-| `pool` | Interest curves, rewards, revenue, pool math. |
-| `strategy` | Multiply, swap collateral and debt, router guards, happy and edge paths. |
-| `fuzz` | Proptest properties (see below). |
-| `meta` | Footprint, budget breakdown, chaos and stress sims, invariants, reentrancy, TTL. |
-
-Liquidation alone splits across seven modules by role: happy-path smoke, input-validation coverage, quantitative math invariants, boundary behavior, mixed-decimal pairs, the e-mode combo, and anti-ratchet bonus regression (partial liquidations can't extract more collateral per unit of debt repaid than a single liquidation would). That split tracks the implementation complexity the architecture reference flags.
-
-Tests follow `test_<entry>_<condition>_<expected>` naming, such as `test_supply_rejects_zero`. Expected failures use `try_*` helpers with `assert_contract_error`.
-
-> Soroban env state is not thread-safe. Always pass `--test-threads=1`.
+Build contract fixtures first using [[Building and Contributing]]. The baseline contract checks are:
 
 ```bash
-cargo test -p test-harness -- --test-threads=1
-cargo test -p test-harness --test controller -- --test-threads=1
-cargo test -p test-harness --test smoke_test -- --test-threads=1
-
-# Makefile shortcuts
+make fmt-check
+cargo clippy --workspace --all-targets --features price-aggregator/testing -- -D warnings
 make test
+```
+
+`make test` runs the whole workspace with `price-aggregator/testing`, including contract suites outside the shared harness. Running only the harness does not cover those suites. Avoid `--all-features` for ordinary tests: the `certora` feature has a separate compilation and proof path.
+
+For contract artifact changes, `make wasm-size-check` builds deployment WASM and checks both size budgets and prohibited testing entrypoints. `make access-control-check` checks the declared authorization coverage of state-changing entrypoints. These checks complement behavioral tests.
+
+## In-process harness
+
+The harness in `tests/test-harness/` combines native contracts and WASM fixtures in a Soroban test environment. Controller, governance, and price-aggregator contracts run natively; pool and position-NFT contracts load WASM. Rebuild fixtures after changing their contracts.
+
+The default fixture mocks authorization and disables resource limits. Dedicated authorization tests must configure realistic authorization, and resource tests must enable or measure the relevant limits. A passing default scenario alone does not establish those properties.
+
+Use focused targets while developing:
+
+```bash
+make test-harness
 make test-one FILE=controller
 make test-match PATTERN=liquidation
-```
-
-The harness disables Soroban budget metering by default. Opt in with `LendingTest::new().with_budget_enabled()` to test resource limits.
-
-## Property tests
-
-Property tests live in `tests/test-harness/tests/fuzz/`. Each names an invariant and runs randomized scenarios over the full controller and pool WASM. Failures shrink to minimal cases stored in committed `*.proptest-regressions` files, which replay automatically. `PROPTEST_CASES` sets the case count (Makefile default `256`).
-
-| Property | Asserts |
-| --- | --- |
-| `prop_accounting_conservation` | Solvency inequality, supply/borrow/revenue conservation (±4 units), non-negative reserves, monotonic supply and borrow indexes after random op sequences. |
-| `prop_owner_only_endpoints_reject_unauthed` | Privileged controller endpoints reject calls with no mocked auth. |
-| `prop_governance_endpoints_reject_unauthed` | Every governance entrypoint rejects unauthed calls: the timelock `propose_*` proposers and the governance-self meta-admin. |
-| `prop_strategy_under_budget` | `multiply` either succeeds with live HF, fails cleanly, or panics only with budget-related messages. |
-| `prop_multiply_leverage_hf_safe` | Successful multiply: HF ≥ 1 WAD, zero router allowance, flash guard cleared; failed multiply leaves no dangling account. |
-| `prop_strategy_swap_collateral_balance_delta` | Empty swap payload rejected; valid payload yields collateral and zero allowance. |
-| `prop_short_aggregator_rejected` | An aggregator that transfers input but returns zero output is rejected; flash guard cleared. |
-| `prop_liquidation_matches_bigrational_reference` | Production liquidation USD and per-asset seizure match an exact `BigRational` reference within documented ULP bounds. |
-
-```bash
-make proptest PROPTEST_CASES=256
-make proptest-one TEST=prop_accounting_conservation PROPTEST_CASES=1000
-PROPTEST_CASES=10000 cargo test --release -p test-harness --test fuzz -- --test-threads=1
-```
-
-The operation alphabet (`ops.rs`) drives weighted random sequences over two users and three assets (Supply, Borrow, Repay, Withdraw, Advance, ClaimRevenue). Each property asserts its invariants after every step, whether the op succeeded or reverted.
-
-## Fuzzing
-
-`tests/fuzz/` holds the `cargo-fuzz` package. It exercises inputs unit tests never enumerate: fixed-point rounding, index accrual, liquidation edges, multi-step flows, strategy routing, auth boundaries, TTL behavior, and accounting conservation.
-
-```bash
-make fuzz-build                 # compile libFuzzer targets
-make fuzz FUZZ_TIME=60          # fast math/native targets
-make fuzz-contract FUZZ_TIME=60 # full protocol flow targets
-make miri-common                # UB checks for pure fixed-point math
-```
-
-`make fuzz` runs the cheap function targets (`fp_math`, `rates_and_index`, `fp_ops`). `make fuzz-contract` runs the protocol-flow targets (`flow_e2e`, `flow_strategy`, `pool_native`). Flow seeds are valid fixed-width operation streams, and you minimize a crash with `cargo fuzz tmin` before keeping it as evidence. Coverage replays the existing corpus through instrumented targets and filters out harness, dependency, and stdlib code, so reports focus on `common/`, `controller/`, and native `pool/` source. The corpus, artifacts, and coverage output stay local and git-ignored.
-
-[`.github/workflows/fuzz.yml`](https://github.com/XOXNO/rs-lending-xlm/blob/main/.github/workflows/fuzz.yml) runs a short PR smoke (function fuzzing plus property tests), longer nightly and manual campaigns (function, protocol-flow, and property), and Miri on the fixed-point math subset. It uploads artifacts and regression files on failure.
-
-## Mutation testing and coverage
-
-`cargo-mutants` checks that a test actually fails when production code is mutated — a passing suite over unmutated code isn't proof the tests assert anything. `make mutants` runs the broad sweep over `common/` and the controller's `helpers/` module. Scoped targets keep a single run under about 10 minutes: `make mutants-math`, `make mutants-rates`, `make mutants-pool`, `make mutants-pool-interest`, `make mutants-oracle-policy`, `make mutants-controller-positions`, `make mutants-controller-strategies`, `make mutants-common`. Install with `cargo install cargo-mutants --locked`; workspace-wide excludes live in `.cargo/mutants.toml`, output lands in `mutants.out/` (git-ignored).
-
-```bash
-make mutants                    # common/ + controller/src/helpers/
-make mutants-pool                # pool crate
-MUTANTS_JOBS=8 make mutants-common
-```
-
-`make coverage` (alias for `make coverage-merged`) runs `common`, `pool`, `controller`, and `test-harness` tests under `cargo-llvm-cov` and writes an lcov file plus a markdown summary to `target/coverage/`. `make coverage-controller` and `make coverage-pool` scope to one contract.
-
-## Live testnet integration harness
-
-`tests/integration/` runs the protocol end-to-end against live Stellar testnet using the `stellar` CLI, friendbot, and the XOXNO swap aggregator. It is built as lego bricks: primitives (`lib/`), then flows (`flows/`), then scenarios (`scenarios/`).
-
-For throughput it splits the suite into independent self-contained worlds, each with its own controller, pool, governance, wallets, and markets, that run concurrently. Wall-clock then tracks the slowest lane rather than the sum. The split follows the aggregator boundary:
-
-| Lane | Phases | Oracle / venue |
-| --- | --- | --- |
-| `agg` | lifecycle + strategies + admin + governance | live Reflector + XOXNO aggregator |
-| `liq` | liquidation + caps | mock oracles, venue-free |
-| `stress` | stress | mock oracles, venue-free |
-
-```bash
-make integration-wasm   # build controller, pool, governance, flash receiver, mock oracles
-
-# Release e2e: three parallel lanes, each gated (what CI runs)
-RUN_TS=$(date +%Y%m%d-%H%M%S) bash tests/integration/scenarios/parallel_e2e.sh
-
-# Single serial world (debugging / resume)
-RUN_TS=$(date +%Y%m%d-%H%M%S) bash tests/integration/scenarios/full_e2e.sh
-```
-
-Each lane is gated independently, and the run is green only when all three are. The release gate (`assert_green.sh`) requires every recorded action to be `ok`, `xfail`, `read`, or a non-error simulation, with no unresolved `FAIL` in any lane. Each run writes a `runs/<RUN_TS>/` directory: a markdown report (every action with status, tx hash, and declared Soroban resources), a machine-readable `actions.tsv`, a resumable `state.env`, and per-action logs. Width-probe research scenarios (the 20-feed liquidation walks) run manually and record a `research` status for intentional frontier misses.
-
-The flows cover real-market supply/borrow/repay/withdraw (single and bulk), flash loan plus all five failure modes, every strategy via aggregator routes, partial, full, bulk, and e-mode liquidations with bad-debt socialization, admin and pause gates, the governance timelock lifecycle on a governance-owned controller, and a 20-mock-market stress frontier driven by fee-less simulation probes.
-
-## Workspace verification bar
-
-Before requesting review, run the checks that match your change (see [`CONTRIBUTING.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/CONTRIBUTING.md)):
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-make test
 make test-pool
 ```
 
-Protocol-sensitive changes also include verification output:
+The domain binaries include `smoke_test`, `controller`, `governance`, `oracle`, `pool`, `strategy`, `composition`, `meta`, and `fuzz`. Additional regression binaries cover specific behavior.
+
+Tests run in parallel by default because each test owns its environment and snapshot. Set `TEST_THREADS=1` when diagnosing interactions between tests. Property-test targets run serially.
+
+## Property tests and fuzzing
+
+Property tests generate contract scenarios and check invariants such as accounting conservation, liquidation arithmetic, authorization, and strategy settlement. The suite includes an exact rational reference for liquidation calculations and persists failing randomized cases in source-adjacent `*.proptest-regressions` files.
 
 ```bash
-./certora/compile_all.sh
-./certora/scripts/run_profile.py fast
-make fuzz FUZZ_TIME=30
-make proptest PROPTEST_CASES=256
+make proptest
+make proptest-one TEST=prop_accounting_conservation PROPTEST_CASES=256
 ```
 
-> Use `cargo test --workspace`, not `--all-features`. The `certora` feature changes linkage and breaks the normal test build.
+The property targets use release mode. Each randomized module has its own default case count; `PROPTEST_CASES` overrides that count. Deterministic regression tests in the same binary do not become randomized when the override changes.
 
-You can mirror CI locally with [nektos/act](https://github.com/nektos/act) through `.github/scripts/act-local.sh` or `make act-ci`.
+The separate `tests/fuzz/` workspace uses libFuzzer through `cargo-fuzz` and nightly Rust:
 
-## Launch gates
+```bash
+make fuzz-build
+make fuzz FUZZ_TIME=60
+make fuzz-contract FUZZ_TIME=60
+```
 
-[ADR 0009](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0009-mainnet-launch-hardening-and-operational-control.md) sets the conditions for public mainnet unpause. The baseline verification evidence is the command list in [`SCF_BUILD_ARCHITECTURE.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md#14-verification-surface) §14: `cargo fmt --check`, `cargo test --workspace`, `make test`, `make test-pool`, the Certora `--features certora` harness checks, keeper tests, and the fuzz build gate. On top of that, launch requires full Certora profiles, fuzz replay logs, coverage reports, and static-analysis reports, all run against the target commit with the output reviewed.
+`make fuzz` runs `fp_math`, `rates_and_index`, and `fp_ops`. `make fuzz-contract` runs `flow_e2e`, `flow_strategy`, `pool_native`, and `aggregator`. The time limit applies to each target.
 
-On top of that evidence, before public unpause:
+Preserve and minimize a failing input before diagnosing it. A fuzz campaign establishes what its targets, seeds, inputs, and runtime exercise; it does not exhaust all protocol states.
 
-- External audit findings are closed, accepted with rationale, or deferred with a written decision.
-- Testnet runs 14 consecutive days with no unresolved P0/P1 incidents, unexplained accounting drift, stale TTL windows, or oracle configuration drift.
-- Governance owns the controller, and the mainnet timelock delay is at least `TIMELOCK_MIN_DELAY_LEDGERS` (34,560 ledgers, 48h).
-- Governance `PROPOSER`, `EXECUTOR`, and `CANCELLER` duties are assigned; delegated `EXECUTOR` and `CANCELLER` can't be the same address.
-- Monitoring covers market caps, reserves, oracle freshness and deviation, health-factor distribution, liquidatable accounts, bad-debt events, index freshness, TTL windows, timelock operations, privileged calls, and revenue claims.
-- A testnet pause drill confirms pause blocks gated mutations, views stay usable, and unpause restores operation.
-- Keeper configuration enumerates every launched `HubAssetKey`.
+## Additional quality checks
 
-Any unresolved P0/P1 incident, unexplained accounting drift, or launch-blocking audit finding holds public unpause until it's resolved or deferred with documented risk acceptance.
+Use these checks for a specific validation question:
 
-## See also
+| Check | Command | What the result shows |
+| --- | --- | --- |
+| Miri | `make miri-common` | Undefined-behavior checks for the selected pure fixed-point helpers. |
+| Mutation testing | `make mutants-math`, `make mutants-pool` | Whether the selected tests detect generated changes to arithmetic or pool code. |
+| Broader mutation testing | `make mutants` | Mutation checks across the configured contract and shared-code targets. |
+| Coverage | `make coverage-merged` | Instrumented source coverage across the configured contract suites and shared harness. |
+| Scoped coverage | `make coverage-controller`, `make coverage-pool` | Coverage for a selected contract. |
+| Documentation | `make docs-check` | Repository documentation links and source references resolve. |
 
-- [[Formal Verification]]: the Certora proof track.
-- [[Building and Contributing]]: environment setup and the pull-request checklist.
-- [[Protocol Invariants]]: the invariant inventory tests and rules map back to.
-- [[Risk and Liquidations]]: the liquidation behavior the liquidation test modules and the `BigRational` reference pin down.
+Coverage output is written under `target/coverage/`. Coverage measures executed source, while mutation results help evaluate whether tests detect wrong behavior. Neither establishes protocol correctness on its own.
 
+The keeper and lending exporter use separate Cargo workspaces. Run their checks through their own manifests when changing those services:
+
+```bash
+cargo test --manifest-path services/keeper/Cargo.toml
+cargo test --manifest-path services/lending-exporter/Cargo.toml
+```
+
+## Live testnet integration
+
+The scripts in `tests/integration/` deploy contracts, fund test wallets, and submit real network transactions. They exercise integration with the Stellar CLI, RPC, price sources, and swap routes. Local harness results do not establish that those dependencies are reachable or configured correctly.
+
+From the repository root, build integration artifacts and run the testnet lanes:
+
+```bash
+make integration-wasm
+NETWORK=testnet RUN_TS=$(date +%Y%m%d-%H%M%S) bash tests/integration/scenarios/parallel_e2e.sh
+```
+
+The default lanes are `agg`, `liq`, `stress`, `flash`, and `blend`. Each uses a separate run identifier and environment. `E2E_LANES` selects a narrower set for focused work.
+
+The parallel runner checks process exits, completion markers, and each lane's recorded results. Unresolved failures, unexpected successes, and simulation errors fail the gate. Review the action log and expected failures as well as the final status; selecting fewer lanes narrows the evidence.
+
+## CI and review evidence
+
+Workflows have branch and path filters, so inspect which jobs actually ran for the change.
+
+| Workflow | Validation |
+| --- | --- |
+| `tests.yml` | Formatting, documentation checks, selected shell syntax checks, artifact checks, workspace tests, and linting. |
+| `security.yml` | Authorization-coverage checks and Soroban security detectors. |
+| `scout.yml` | Scout detector reports with the configured severity threshold. |
+| `fuzz.yml` | Pull-request fuzz, property, Miri, and mutation checks; scheduled and manual campaigns. |
+| `coverage.yml` | Coverage reports and comparison with the main-branch baseline. |
+| `e2e.yml` | Manually dispatched testnet integration. |
+
+A useful review record identifies the revision, selected checks, inputs or case counts, observed results, and limitations. Report skipped checks and environmental failures explicitly. Passing CI is evidence for the jobs that execute, not a substitute for reviewing assumptions or deployed configuration.
+
+## Sources and related pages
+
+- [Verification targets](https://github.com/XOXNO/rs-lending-xlm/blob/main/Makefile), [harness fixtures](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/test-harness/src/setup/builder.rs), and [property-test configuration](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/test-harness/tests/fuzz/config.rs).
+- [Testnet runner](https://github.com/XOXNO/rs-lending-xlm/blob/main/tests/integration/scenarios/parallel_e2e.sh) and [CI workflows](https://github.com/XOXNO/rs-lending-xlm/tree/main/.github/workflows).
+- [[Building and Contributing]] covers setup and review preparation. Continue to [[Formal Verification]] for proof evidence.

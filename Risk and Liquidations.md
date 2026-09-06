@@ -1,152 +1,95 @@
 # Risk and Liquidations
 
-How XOXNO Lending decides an account is solvent, what gates new borrowing, how spokes change those gates, and how liquidation and bad-debt socialization work.
+Liquidation repays an unhealthy account's debt and takes collateral in return. The collateral includes a bonus, so liquidation reduces the borrower's assets as well as their debt.
 
-All risk math computes in USD WAD. Prices come from the controller's oracle layer, which resolves every priced read through one strict, fail-closed path — there is no separate "liquidation" or "risk-increasing" leniency tier. See [[Oracle System]] for price resolution and [[Accounting and Numeric Domains]] for the numeric model and rounding directions.
+An account with debt becomes eligible when its health factor falls below `1`. Read [[Health Factor and Collateral]] for the calculation and [[Managing Positions]] for ways to add collateral or repay debt.
 
-## Health factor
+## Who can liquidate
 
-The health factor (HF) is liquidation-threshold-weighted collateral divided by total borrow value, in WAD ([`contracts/controller/src/risk/totals.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/risk/totals.rs)):
+Any caller who authorizes their repayment can liquidate an eligible account, including the account's owner. A debt-free account or an account with health factor at least `1` cannot be liquidated.
 
-```text
-weighted_collateral = sum(collateral_value * liquidation_threshold_bps / BPS)
-total_borrow        = sum(borrow_value)
-HF                  = weighted_collateral / total_borrow
-```
+Liquidation needs valid prices for the account's positions. A required price that is missing, stale, invalid, or outside the configured tolerance stops the transaction. An estimate uses the same planning rules as execution, but prices, balances, and available liquidity can change before submission.
 
-- `HF >= 1.0 WAD` with debt present: the account is solvent.
-- `HF < 1.0 WAD` with debt present: the account is liquidatable.
-- No debt: `HF = i128::MAX`, treated as infinite.
-- A tiny debt against large collateral can produce a ratio too large for `i128`. The division saturates to `i128::MAX` instead of reverting, so a legitimately over-collateralized account never hard-fails a health check on the size of its own debt.
+## Repayment and collateral
 
-The HF uses liquidation thresholds, not LTV. Collateral value is floored at each step, the threshold weighting is floored, and the final division floors, so rounding slack cannot push a failing account above the `1.0` boundary.
+The liquidator specifies positive debt payments. The controller merges duplicate market entries and limits repayment to the debt owed and the amount allowed by the liquidation calculation. Planned excess is not taken from the liquidator; an estimate reports it as unused input.
 
-## LTV and liquidation threshold
+Debt reduction uses the tokens the pool actually receives. If a token delivers less than the planned amount, the controller reduces the collateral award in proportion to the received USD value. Requested payment alone does not entitle the liquidator to collateral.
 
-Two per-asset risk parameters gate two distinct events:
+Collateral is taken across the account's supply positions in proportion to their USD values. Each position's seizure is capped at its held balance. The protocol takes a fee from the bonus, and the liquidator receives the remainder; the fee does not apply to repayment principal. Rounding and insufficient collateral can reduce the effective bonus or leave a small repayment with no payable seizure.
 
-- Loan-to-value (LTV) gates new borrowing. New debt is admitted only while:
+### Choosing how to receive collateral
 
-  ```text
-  post_borrow_total_debt <= sum(collateral_value * loan_to_value_bps / BPS)
-  ```
-
-  `require_post_pool_risk_gates` checks this LTV bound and the HF bound together, in one prefetch, after the pool call that opens the debt. Both fail with `InsufficientCollateral`; a configured minimum floor beneath that fails with `MinBorrowCollateralNotMet`.
-
-- Liquidation threshold gates liquidation, through the HF above.
-
-Configuration requires `liquidation_threshold_bps > loan_to_value_bps`, so an account that borrows to its LTV limit still sits above the liquidation boundary. The gap between LTV and threshold is the safety buffer. Using the liquidation threshold for borrow admission would admit too much debt.
-
-Separately, the pool itself rejects a borrow whose raw amount rounds down to zero scaled debt shares under the current borrow index (`BorrowRoundsToZeroShares`). Without this guard a vanishingly small borrow could debit pool cash and transfer tokens while recording no debt at all — a free borrow. The protocol's own decimal and index bounds already keep any real 1-unit borrow positive by a thin margin; the guard is defense in depth against that margin narrowing.
-
-Other config bounds enforced at listing ([`architecture/INVARIANTS.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/INVARIANTS.md), §4.1):
-
-| Constraint | Meaning |
-|---|---|
-| `liquidation_threshold_bps <= BPS` | Threshold cannot exceed 100% |
-| `liquidation_threshold_bps * (BPS + liquidation_bonus_bps) <= BPS * BPS` | Seizure ceiling: `threshold * (1 + bonus)` stays `<= 100%` |
-| `liquidation_fees_bps <= BPS` | Protocol fee on the bonus cannot exceed 100% |
-| `MinBorrowCollateralUsd` | Minimum LTV-weighted collateral required while debt exists (non-negative, `0` disables the floor) |
-
-The seizure ceiling is a per-asset bound, not a flat maximum bonus. The product `threshold * (1 + bonus)` must stay at or below 100%, so a liquidation cannot be configured to seize more than the position holds.
-
-## Spokes: scoped risk parameters
-
-A **spoke** is a named, independently configured view over the shared central pool: its own per-asset LTV, liquidation threshold, bonus, protocol fee, supply/borrow caps, pause/freeze flags, optional oracle override, and liquidation curve (below). An account belongs to exactly one spoke (`AccountMeta.spoke_id`), and every risk parameter used to price its positions comes from that spoke's listing of the asset, not from a single global market config ([`contracts/controller/src/spoke/`](https://github.com/XOXNO/rs-lending-xlm/tree/main/contracts/controller/src/spoke), [`contracts/controller/src/config/spoke.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/config/spoke.rs)).
-
-This is the successor to what earlier versions of the protocol called e-mode: instead of a single opt-in category that boosts LTV for correlated assets, every account already sits in a spoke, and any spoke can list an asset with tighter or looser risk parameters than another. A "high-LTV stablecoin" grouping is a spoke that lists only stablecoins with a higher LTV; a conservative spoke can list volatile assets with a lower one.
-
-- `governance.propose_add_spoke` → `create_hub` / `add_spoke` create a hub (an isolated-liquidity domain gating which `(hub, asset)` markets exist) and a spoke within it. `add_spoke` stamps the spoke with default liquidation-curve values so storage always carries effective parameters.
-- `add_asset_to_spoke` / `edit_asset_in_spoke` (input: `SpokeAssetArgs`) list or update an asset's `SpokeAssetConfig` for one spoke: `is_collateralizable`, `is_borrowable`, `paused`, `frozen`, `loan_to_value`, `liquidation_threshold`, `liquidation_bonus`, `liquidation_fees`, `supply_cap`, `borrow_cap`, and an optional per-spoke `oracle_override`. `paused` blocks every action (supply, borrow, withdraw, repay) on that spoke-asset; `frozen` blocks new entries only, so existing positions can still exit.
-- `remove_asset_from_spoke` delists one asset from one spoke. `remove_spoke` deprecates the whole spoke (`SpokeConfig.is_deprecated`): new activity is blocked (`SpokeDeprecated`), but existing positions in that spoke keep pricing and can still be closed.
-
-Every governance-scheduled spoke edit re-validates `liquidation_threshold_bps > loan_to_value_bps` and the seizure ceiling at execute time, not just at propose time, so a stale or bypassed proposal can't slip an unsafe config into storage.
-
-## Liquidation flow
-
-`liquidate(liquidator, account_id, debt_payments)` is open to any liquidator beyond authorizing their own debt spend ([`contracts/controller/src/positions/liquidation/mod.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation/mod.rs)). The pipeline runs auth, aggregate, cache, validate, plan, repay, seize, post-check, persist, emit.
-
-1. Authorization and guards. The call requires `liquidator.require_auth()` and reverts if a flash loan is in progress. The liquidator cannot be the account owner.
-2. Pricing. Every price read goes through the protocol's one fail-closed resolution path: a missing, stale, or unreadable source reverts, and a price outside the tolerance band reverts with `UnsafePriceNotAllowed`. There is no permissive fallback for liquidation or for any other priced flow — permissiveness only exists as a flow choosing not to price at all (`repay` never needs a price to reduce debt).
-3. HF gate. A debt-free account reverts immediately with `HealthFactorTooHigh`, skipping pricing entirely. Otherwise liquidation proceeds only when `HF < 1.0 WAD`; an account at or above `1.0` reverts the same way.
-4. Plan repayment. The liquidator's aggregated payments are capped at each position's actual debt (computed with a ceiling close-amount), and any excess is refunded. Seizure math uses the normalized `repay_usd`, not the raw payment.
-5. Repay and seize. Repaid debt transfers from the liquidator into the central pool and settles in one batched pool call, which burns the matching scaled debt. Collateral seizes to the liquidator in one batched pool call, with bonus; the protocol fee on the bonus is credited to the pool's protocol-revenue accrual.
-6. Post-check. The controller re-aggregates totals. If the account is now socializable bad debt it runs cleanup; otherwise it persists both account sides.
-
-Liquidation deliberately bypasses the spoke's `paused` flag — pausing an asset for an incident must not also block the liquidations that keep the market solvent. Ordinary `withdraw` and `repay` honor `paused` (a `frozen` asset still allows both).
-
-### Liquidation curve: repayment target and bonus (ADR 0012)
-
-Each spoke carries a three-parameter liquidation curve, stamped with defaults at spoke creation and tunable per spoke through the timelocked `set_spoke_liquidation_curve` ([`contracts/controller/src/positions/liquidation/math.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation/math.rs), [ADR 0012](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0012-per-spoke-liquidation-curve.md)):
-
-| Parameter | Meaning | Default |
+| Mode | Result | Requirements |
 |---|---|---|
-| `liquidation_target_hf_wad` | HF a liquidation aims to restore | `1.02 WAD` |
-| `hf_for_max_bonus_wad` | HF at or below which the max bonus applies | `target / 2` (`0.51 WAD`) |
-| `liquidation_bonus_factor_bps` | Scales the bonus increment between base and max | `10_000` (1.0x — reproduces flat-bonus behavior) |
+| `Transfer` | The pool pays underlying tokens, after the protocol fee | Enough tracked cash for the payout |
+| `Credit(account_id)` | Supply shares move to another account, after the protocol fee | A different account in the same spoke, in Normal mode, controlled by the liquidator as owner or active delegate |
+| `Credit(0)` | A receiving account is created for the liquidator | The receiver uses the liquidated account's spoke, including a deprecated spoke |
 
-The bonus interpolates linearly from the account's base bonus toward its max as HF falls from the target toward `hf_for_max_bonus_wad`: `scale = (target - hf) / (target - hf_for_max_bonus)`, clamped to `[0, 1]`, and the bonus increment (`max - base`) is scaled by `scale` and then by `bonus_factor`. Default parameters reproduce the pre-curve flat-bonus behavior byte for byte; tightening the curve makes a barely-underwater account pay less bonus and a deeply-underwater one pay more, which is the incentive a liquidator needs exactly when bad debt risk is highest.
+Normal mode is the ordinary lending-account mode created by supply. Credit mode needs no collateral cash. It preserves total pool supply shares: seized shares become receiver shares plus protocol revenue. The receiver must have room within its supply-position limit. Entry supply caps and collateral-entry permissions do not block this share transfer.
 
-`estimate_liquidation_amount` prices the repayment in up to three tiers:
+Existing receiver positions retain their own risk parameters. A new receiver position uses the current listing, so credit does not copy the liquidated account's potentially more generous terms. Credit to the liquidated account itself is forbidden.
 
-1. **Primary** — repay toward the curve's target HF. Accepted only if it fully restores `HF >= 1.0`.
-2. **Deep-insolvency check** — if the primary tier can't restore solvency, the protocol first checks whether the largest possible seizure (the base tier below) still leaves the account underwater but strictly healthier than before. If so, that seizure applies immediately: a partial target can't do any better when even a full-collateral seizure won't fix the account.
-3. **Fallback** — otherwise, retry toward a lower target (`target - 0.01 WAD`) without requiring full restoration.
-4. **Base (max-collateral)** — the last resort: the largest repayment the account's collateral supports at the base bonus, capped at total debt.
+## Repayment target and bonus
 
-Bonus bounds are per account. The base bonus is the collateral-value-weighted average of each position's configured bonus. The max bonus is the largest bonus that keeps `effective_threshold * (1 + bonus) <= 1` (`max_bonus_for_threshold`), where `effective_threshold` is the account's weighted-collateral-to-collateral proportion. Base is clamped to max so the interpolation range stays non-negative.
+Each spoke sets a target health factor and a curve that increases the quoted bonus as health falls. These are configuration defaults, not a guarantee that every account uses them:
 
-Total seizure is `repay_usd * (1 + bonus)`, distributed across the account's collateral pro-rata by USD value, then converted to each asset's native units. Each asset's seizure is capped at the position's actual balance. The base side floor-divides so the bonus side absorbs rounding before the protocol fee applies, and `protocol_fee <= seized_amount` holds. A full-position seizure uses the pool's half-up conversion to match the pool's full-close rounding and avoid a sub-unit residue that would trip the dust gate; partial seizures floor.
+| Parameter | Default |
+|---|---:|
+| Target health factor | `1.10` |
+| Health factor at which the curve reaches its full bonus increment | `0.80` |
+| Bonus increment factor | `10,000 BPS` (`100%`) |
 
-## Bad-debt socialization with an index floor
+The account's base bonus is the collateral-value-weighted average of its stored bonuses. The maximum follows its effective liquidation threshold. Between the target and the maximum-bonus health factor, the curve interpolates the increment from base to maximum and applies the configured factor.
 
-A stressed account can keep collateral so small that the liquidation bonus alone exceeds the residual collateral value. No rational liquidator closes the rest, so the remaining debt is uncollectable. Rather than leave it on the books or pause the market, the protocol socializes the loss across that market's suppliers by reducing the supply index. [[Architecture Decisions]] records this as ADR 0007 ([`architecture/decisions/0007-bad-debt-socialization-with-index-floor.md`](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0007-bad-debt-socialization-with-index-floor.md)).
+The calculation also limits the bonus when needed to avoid worsening health during a partial liquidation. It normally sizes repayment toward the target, capped by collateral backing and total debt. It quotes a full debt close when the base bonus cannot satisfy that health-preserving ceiling, or when the calculated partial close would leave more than zero but less than `$5` of debt.
 
-Trigger (`is_socializable_bad_debt`): after liquidation, an account is socializable when
+The payment plan must cover full debt when the health-preserving ceiling is nonnegative but below the base bonus. A smaller plan fails with `FullCloseRequired`, allowing only a rounding-sized valuation difference. Actual debt reduction still follows measured receipts, so an under-delivering token can leave debt. Other cases can accept partial plans. Neither a successful liquidation nor the target calculation guarantees that the account finishes healthy.
 
-```text
-debt > collateral  AND  collateral_usd_wad <= BAD_DEBT_USD_THRESHOLD (5 USD WAD)
-```
+## Pauses and restrictions
 
-When triggered, `execute_bad_debt_cleanup` ([`contracts/controller/src/positions/liquidation/bad_debt.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation/bad_debt.rs)) collects every supply (`Deposit`) and debt (`Borrow`) position into one batch and seizes it all in a single cross-contract call to the pool. It emits `CleanBadDebtEvent { account_id, total_borrow_usd_wad, total_collateral_usd_wad }` and removes the account.
+Global pause leaves liquidation available, but individual asset restrictions still apply:
 
-Only the `Borrow`-side seizures move the index. A `Deposit` seizure adds the scaled amount to pool revenue with no index motion. A `Borrow` seizure unscales the debt and calls `apply_bad_debt_to_supply_index` ([`contracts/pool/src/interest.rs`](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/interest.rs)):
+| Restriction | Liquidation effect |
+|---|---|
+| Debt asset is `paused` | Its repayment leg is blocked |
+| Debt asset is `frozen` | Repayment remains allowed |
+| Collateral is `paused` or `frozen` | Seizure remains allowed |
+| Collateral is `no_seize` | Its nonzero seizure leg is blocked |
+| Flash-loan guard is active | Liquidation is blocked |
 
-```text
-total_supplied_value = supplied * supply_index
-capped               = min(bad_debt, total_supplied_value)
-reduction_factor     = (total_supplied_value - capped) / total_supplied_value
-new_supply_index     = supply_index * reduction_factor
-```
+Because seizure is proportional across collateral, a blocked collateral leg can stop the whole liquidation. Credit mode addresses cash shortages; it does not bypass `no_seize` or price validation.
 
-The final write floors at `SUPPLY_INDEX_FLOOR_RAW` (`= WAD`, i.e. `10^18` raw RAY, or `10^-9` in decimal terms). This is the only path that lowers the supply index. Revenue-accrual paths short-circuit when `index <= floor`, so a near-zero index cannot cause a divide-by-zero in `scaled * index / RAY` reconstruction.
+## Bad-debt cleanup
 
-A severe single-step index drop has no dedicated on-chain event, and the pool does not self-pause. Operators detect it from the emitted market-state snapshot and can pause manually.
-
-`clean_bad_debt(caller, account_id)` is a **permissionless** standalone path that requires no flash loan in progress; `caller.require_auth()` only records who submitted it, and the call is deliberately not gated by the pause guard, so stranded bad debt can be crystallized even while a market is paused. It reverts with `DebtPositionNotFound` if the account carries no debt, and `CannotCleanBadDebt` if the account isn't actually socializable — a caller can only apply an already-realized loss, never manufacture one. Keepers are the expected callers but hold no privileged role on this entrypoint.
+Bad debt is debt that exceeds the account's remaining collateral value. Permissionless cleanup is available when both conditions hold:
 
 ```text
-HF < 1.0 WAD? -- no --> revert HealthFactorTooHigh
-   | yes
-   +-> try primary tier (target HF, full restore) --works-----+
-   |       | does not work                                    |
-   +-> deep-insolvency check (max seizure still helps?) ------>+--> repay debt
-   |       | no                                                |
-   +-> try fallback tier (target - 0.01 WAD) --works---------->+
-   |       | does not work                                     |
-   +-> base tier (max collateral, last resort) ----------------+
-                                      |
-                                      v
-                seize collateral + bonus -> protocol fee on bonus
-                                      |
-              bad-debt threshold met? -- no --> persist account state
-                                      | yes
-              socialize loss into supply index -> remove account
+debt_usd > collateral_usd
+collateral_usd <= 5
 ```
 
-## See also
+Liquidation checks these conditions afterward. Anyone can also call `clean_bad_debt` with their own authorization. Governance can use the owner-only `force_socialize_bad_debt` operation for an insolvent account without the `$5` collateral limit; its authorization and delay are described in [[Governance and Timelock]].
 
-- [[Accounting and Numeric Domains]]
-- [[Oracle System]]
-- [[Controller]]
+Both cleanup paths require outstanding debt, readable account and NFT ownership state, valid prices, and no active flash-loan guard. Global pause and listing flags do not block standalone cleanup.
+
+Cleanup takes every remaining supply and debt position. It reclassifies collateral shares as protocol revenue, writes off debt in each debt position's own market, releases spoke usage, and removes the account and its NFT atomically. It does not first net supply against debt in the same market. The cleanup event reports the account's USD debt and collateral totals before removal.
+
+### How suppliers bear the loss
+
+Writing off debt reduces that market's supply index, lowering the value of all its supply shares, including protocol revenue shares. Seizing collateral into revenue does not itself move the index. The loss remains within the affected hub-asset market.
+
+The supply index has a fixed floor of `10^24` raw RAY, equal to `0.001`. The floor prevents conversion through a zero index but can leave claims above the market's remaining backing. Writeoff does not necessarily lower an index already at the floor, and it does not automatically pause the market.
+
+Recapitalization adds funds against a backing shortfall. It does not restore the lost supply index or recreate the removed account. See [[Central Pool]] and [[Accounting and Numeric Domains]] for backing, reserves, and loss accounting.
+
+## Integration reference
+
+Partial token seizures round down; full closes use the pool's full-close conversion. Planned positive transfer-mode fees have a minimum of one smallest token unit, capped by the gross withdrawal; reduced receipts can scale that fee down further. Credit-mode fees round up in shares, and receiver credit is the exact remainder.
+
+Liquidation reports measured repayment USD in `LiquidationEvent`, followed by position updates and any cleanup event. Monitor market snapshots for index losses and backing shortfalls; the index floor is not evidence of solvency.
+
+- [Liquidation entry and receiver rules](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation/mod.rs)
+- [Repayment target and bonus calculation](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation/curve.rs)
+- [Repayment, seizure, and fee rounding](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/controller/src/positions/liquidation/math.rs)
 - [[Protocol Invariants]]

@@ -1,45 +1,38 @@
 # XOXNO Lending
 
-A multi-asset lending protocol for Stellar Soroban, built around a governance, controller, and central-pool architecture.
+XOXNO Lending is a collateralized lending protocol on Stellar Soroban. Suppliers provide assets to lending markets and earn interest. Borrowers use accepted collateral to borrow within the account's limits.
 
-Governance owns the controller and timelocks protocol-admin changes. The controller owns account state, oracle validation, risk checks, liquidations, flash loans, and strategy entrypoints. One central pool contract holds liquidity and asset-scoped accounting for every listed market.
+An account groups collateral and debt under one set of risk rules. Interest and price changes affect its health. If the account becomes unhealthy, liquidation can repay debt by seizing collateral; unrecoverable debt can reduce supplier balances.
 
-> **Status: pre-audit.** Mainnet launch is gated by the hardening checklist in [ADR 0009](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/decisions/0009-mainnet-launch-hardening-and-operational-control.md) and the verification evidence in [SCF_BUILD_ARCHITECTURE.md](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md). Read [[Security]] before relying on this code.
+## Learn the protocol
 
-## Start here
+Follow these pages in order to understand the main concepts and actions:
 
-- New to the protocol? Read [[Architecture Overview]] for the system topology and how the contracts fit together.
-- Integrating or auditing? Go to [[Controller]] (the single user-facing contract), then [[Risk and Liquidations]] and [[Protocol Invariants]].
-- Contributing? See [[Building and Contributing]].
+1. [[Architecture Overview]] — markets, shared liquidity, spokes, and accounts.
+2. [[Health Factor and Collateral]] — borrowing capacity and the liquidation boundary.
+3. [[Interest Rates]] — how supplied balances and debt accrue interest.
+4. [[Managing Positions]] — supply, borrow, repay, withdraw, and account authority.
+5. [[Risk and Liquidations]] — liquidation, repayment incentives, and supplier losses.
 
-## Map of the wiki
+[[Oracle System]] explains the prices used in risk decisions. [[Governance and Timelock]] explains administrative powers and restrictions. [[Security]] covers trust assumptions, evidence limits, and private vulnerability reporting.
 
-### Contracts
-- [[Controller]]: the user-facing contract for accounts, market setup, risk, liquidation, flash loans, strategies.
-- [[Central Pool]]: the controller-owned liquidity contract for asset-keyed custody, indexes, reserves, rate updates, flash-loan settlement.
-- [[Governance and Timelock]]: controller ownership, admin-input validation, the ledger-based timelock, and emergency pause.
-- [[Oracle System]]: dual-source pricing with a sanity band, fail-closed on every read.
+## Use integrated operations
 
-### Protocol mechanics
-- [[Accounting and Numeric Domains]]: scaled balances, shared indexes, and the token / WAD / RAY numeric domains.
-- [[Risk and Liquidations]]: health factor, LTV and liquidation thresholds, spokes, and the liquidation flow.
-- [[Flash Loans and Strategies]]: balance-snapshot flash loans and the balance-delta-validated aggregator strategies.
-- [[Protocol Invariants]]: the solvency, oracle, and accounting invariants the protocol maintains.
+[[Flash Loans and Strategies]] compares operations that complete within one transaction:
 
-### Design, security, and verification
-- [[Architecture Decisions]]: the ADRs behind the load-bearing design choices.
-- [[Security]]: reporting, safe harbor, and the protocol's security posture.
-- [[Formal Verification]]: the Certora proof setup and how to run it.
-- [[Testing and Quality]]: unit, integration, and property/fuzz testing, plus the verification bar.
+- [[Flash Loans]] — borrow liquidity and repay principal plus fee before the transaction ends.
+- [[Strategies]] — leverage, collateral and debt swaps, Blend migration, and callback borrowing.
+- [[Vault Integration]] — supply-only DeFindex vault accounts.
 
-### Development
-- [[Building and Contributing]]: toolchain, build, checks, and the pull-request flow.
+## Integrate, review, or contribute
 
-## Repository
+| Goal | Start with |
+| --- | --- |
+| Call the protocol or interpret results | [[Controller]] |
+| Understand custody and market accounting | [[Central Pool]] |
+| Check units, shares, and rounding | [[Accounting and Numeric Domains]] |
+| Review safety properties and design constraints | [[Protocol Invariants]] and [[Architecture Decisions]] |
+| Build and contribute | [[Building and Contributing]] |
+| Select tests or formal checks | [[Testing and Quality]] and [[Formal Verification]] |
 
-The [source repository](https://github.com/XOXNO/rs-lending-xlm) holds the contracts, deployment tooling, architecture records, and verification assets. Key references:
-
-- [README](https://github.com/XOXNO/rs-lending-xlm/blob/main/README.md)
-- [SCF_BUILD_ARCHITECTURE.md](https://github.com/XOXNO/rs-lending-xlm/blob/main/SCF_BUILD_ARCHITECTURE.md): system topology and launch gates
-- [architecture/INVARIANTS.md](https://github.com/XOXNO/rs-lending-xlm/blob/main/architecture/INVARIANTS.md)
-- [architecture/decisions/](https://github.com/XOXNO/rs-lending-xlm/tree/main/architecture/decisions)
+The wiki describes the [source repository](https://github.com/XOXNO/rs-lending-xlm). Deployed contract versions, owners, prices, and configuration must be checked on the selected network; documentation does not establish deployment or audit status.

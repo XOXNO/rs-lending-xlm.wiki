@@ -1,72 +1,70 @@
 # Central Pool
 
-The controller-owned liquidity contract: token custody, per-market indexes, reserves, protocol revenue, rate updates, and flash-loan settlement.
+The central pool holds lending tokens and accounts for supply, debt, interest, and protocol revenue. The controller owns the pool in the repository's deployment flow and authorizes its accounting mutations.
 
-One central pool serves the whole protocol. It holds token custody for every listed asset and stores per-market accounting rows, keyed by hub id and asset. It runs market-scoped accounting and token transfers for requests the controller authorizes, and nothing else — it never calls an oracle, router, governance, or another pool, and it stores no account ownership, oracle configuration, or spoke/e-mode state.
+## One custodian, separate market books
 
-Source: [contracts/pool/src/lib.rs](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/lib.rs), [contracts/pool/src/cache.rs](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/cache.rs), [contracts/pool/src/interest.rs](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/interest.rs), [contracts/pool/src/views.rs](https://github.com/XOXNO/rs-lending-xlm/blob/main/contracts/pool/src/views.rs). The ABI is the `LiquidityPoolInterface` trait ([interfaces/pool/src/lib.rs](https://github.com/XOXNO/rs-lending-xlm/blob/main/interfaces/pool/src/lib.rs)).
+A market is identified by a **hub asset**: a hub ID and token address. Every market has its own cash balance, supply and debt shares, indexes, revenue shares, and rate settings.
 
-## Only the controller may call it
+The same token can appear in several hubs. Those markets have separate accounting, while their tokens share one physical balance in the pool contract. Separate market books do not isolate the effects of a malicious token contract.
 
-Every mutating, maintenance, and WASM-upgrade endpoint is gated by `#[only_owner]`, and the owner is the controller (set in `__constructor`). Users never reach pool state directly; liquidity accounting passes through controller risk and oracle checks first. The read-only view endpoints are ungated.
+The pool does not own user accounts or decide account health. The controller manages account authority, spoke rules, caps, and price-based risk checks; the pool enforces its cash and accounting constraints. See [[Architecture Overview]] and [[Controller]].
 
-Each endpoint carries a hub-asset coordinate (`hub_id` + asset address) in its arguments, or inside each batch entry, so one pool call processes many market-scoped entries at once — including entries on different hubs.
+## Cash is available liquidity
 
-## Asset-keyed custody and per-market accounting
+Market cash is recorded in native token base units. It is distinct from both supplied shares and the token contract's reported pool balance.
 
-Storage keys separate markets by `HubAssetKey` (hub id + asset), not by separate contracts. Each market is two persistent records:
-
-| Key | Holds |
+| Flow | Effect on booked cash |
 | --- | --- |
-| `PoolKey::Params(hub_asset)` | `MarketParamsRaw`: interest-rate model parameters, reserve factor, flash-loan fee, asset id and decimals |
-| `PoolKey::State(hub_asset)` | `PoolStateRaw`: `supplied`, `borrowed`, `revenue`, `supply_index`, `borrow_index`, `last_timestamp`, `cash` (all RAY-scaled except `last_timestamp`) |
+| Supply | Credit the receipt measured by the controller |
+| Repayment | Credit the applied repayment; refund excess |
+| Borrow | Debit the amount sent |
+| Withdrawal | Debit the net payout after any liquidation fee |
+| Charged strategy borrow | Debit principal less the withheld fee |
+| Cash flash loan | Return principal within the call; credit the fee |
+| Revenue claim | Debit the amount paid |
+| Recapitalization | Credit only the amount applied to the backing shortfall |
+| Same-market net settlement | No cash movement |
 
-`create_market(hub_id, params)` initializes both records once for the `(hub_id, params.asset_id)` pair, with fresh RAY indexes (`supply_index` and `borrow_index` both `RAY`) and zeroed totals.
+Sending tokens directly to the pool does not increase lendable cash or mint shares. Supported inbound flows measure receipts before accounting; this handles under-delivery where supported but does not make arbitrary rebasing, dishonest balance reporting, or token hooks safe.
 
-## Per-market indexes and scaled balances
+## Liquidity and backing checks
 
-Positions are stored scaled against the market's supply or borrow index at RAY precision; actual amounts are reconstructed at read time. Interest accrues to every holder of a market by advancing one shared index, so accrual is O(1) per market row rather than a per-account sweep. Before every market mutation, the pool calls `interest::global_sync` to advance indexes to the current ledger time, then applies the change against the synced state.
+Every outgoing market cash debit must fit its booked cash. A healthy account can still fail to borrow or withdraw when its market lacks liquidity.
 
-The supply, borrow, withdraw, and repay endpoints accept input-ordered batches and return input-ordered scaled mutations:
+Borrow draws also preserve a liquidation cash buffer equal to 200 BPS of the floor-valued supplied amount. Strategy debt openings use the same borrow checks on the full principal before withholding any fee. Ordinary borrowing, user withdrawals, and revenue claims enforce the configured maximum utilization. Liquidation withdrawals skip that utilization gate.
 
-- supply: the controller pre-transfers tokens, then the pool credits scaled shares and raises `cash` and `supplied`.
-- borrow: the pool debits scaled debt, checks reserves and the max-utilization cap, lowers `cash`, and transfers tokens to the receiver. If a positive amount would round down to zero scaled debt shares at the current borrow index, the pool rejects it (`BorrowRoundsToZeroShares`) instead of debiting cash for debt that was never recorded.
-- withdraw: the pool resolves the scaled withdrawal (full position at the sentinel), applies any liquidation fee, checks reserves and solvency, then transfers the net amount.
-- repay: the pool applies the repayment against scaled debt and refunds any overpayment to the payer.
+Withdrawals, same-market net settlement, and revenue claims reject a state with no total supply but outstanding debt. Separately, new supply rejects a market whose floor-valued supplier claims exceed cash plus ceiled outstanding debt.
 
-See [[Accounting and Numeric Domains]] for the RAY/WAD/token-native domains.
+Bad-debt socialization can lower the supply index to its nonzero floor and leave a backing shortfall. Recapitalization contributes tokens without receiving supply shares, applies no more than that shortfall, and refunds any excess. A direct donation does not substitute for this accounted recovery flow. The equations are in [[Accounting and Numeric Domains]].
 
-## Reserves and the cash invariant
+## Shares, interest, and revenue
 
-The pool tracks available reserves with an internal `cash` field per market, not the live token balance. Outgoing transfers check against `cash` reserves (`cache::require_reserves`). Direct token donations to the pool cannot inflate borrowable liquidity; only accounted supply, repay, and reward flows move `cash`. The `get_reserves(hub_asset)` view returns this accounted `cash`, in asset decimals.
+Supply and debt balances are stored as shares against their respective indexes. Market operations accrue elapsed interest before applying their accounting changes. Rate-model updates accrue using the old settings before installing the replacement.
 
-The pool reads live token balances for flash-loan settlement checks, never for normal borrowable-liquidity accounting.
+Protocol revenue is a supply-share claim included in total supplied shares. It participates in the supply index, so it can gain interest and bear a bad-debt write-down alongside other suppliers. Sources include reserved borrow interest, cash flash-loan fees, charged strategy fees, liquidation fees, and seized collateral reclassified as revenue.
 
-## Protocol revenue
+A claim pays at most the lesser of booked cash and the floor-valued revenue claim, subject to market guards. The pool burns the corresponding revenue and total supply shares, then pays its owner, the controller. The controller forwards its measured receipt to the configured accumulator. Revenue is an outstanding claim, not a cumulative earnings counter.
 
-The pool records protocol revenue as a scaled supply claim (`revenue`) and updates the supply index, so revenue accrues alongside suppliers. Revenue comes from the reserve factor on borrow interest, from flash-loan fees, and from strategy fees. `claim_revenue` burns the claimable scaled revenue from the revenue and supplied totals, caps it by reserves, checks solvency, and transfers the amount to the owner (the controller). `add_rewards` injects external reward tokens by raising the supply index for existing suppliers, and reverts when there are no suppliers.
+See [[Interest Rates]] for accrual and [[Risk and Liquidations]] for seizure and socialization.
 
-## Rate updates
+## Atomic operations
 
-`update_params` replaces a market's interest-rate model. It first syncs accrued interest at the old rate model, then verifies and applies the new model, so no interest is mis-attributed across the change. The pool also exposes rate and utilization views (`get_borrow_rate`, `get_deposit_rate`, `get_utilisation`) and sync views (`get_sync_data`, `get_bulk_indexes`) the controller uses to compute indexes without an extra round trip.
+Cash [[Flash Loans]] are settled with exact token-balance checks around payout, callback, and repayment. The pool computes the fee from market settings and pulls principal plus fee through token allowance. These calls leave no lending debt position.
 
-## Flash-loan settlement
+Account [[Strategies]] can open debt before later collateral arrives, but the controller must finish account risk checks before the transaction succeeds. Same-market collateral repayment offsets supply and debt without a token transfer. Fee-free strategy openings and cash flash loans have different settlement rules.
 
-`flash_loan` settles by balance snapshot. The pool checks reserves, requires a WASM receiver, takes a local token-balance snapshot, sends the loan amount, invokes the receiver's `execute_flash_loan` callback, pulls repayment via `transfer_from`, then asserts the post-repay balance equals pre-balance plus fee. Balance checks bracket the callback and the transfer, so repayment cannot use any token other than the loaned one, and the callback cannot retain funds. The pool records the fee as protocol revenue and adds it to `cash`. This matches Soroban's invocation-scoped authorization. The pool commits state before the external invoke (checks-effects-interactions). See [[Flash Loans and Strategies]].
+## Authority and views
 
-## Strategies and seizing
+Pool market mutations, interest maintenance, and WASM upgrades require owner authorization. The pool exposes no separate ownership-transfer endpoint. Read-only views are open.
 
-- `create_strategy` opens strategy debt. The pool records the fee as protocol revenue before transfer, enforces the borrow cap and max-utilization on the full amount, and sends the net amount (`amount - fee`) to the receiver.
-- `net_settle` nets a supply leg against a debt leg on the same hub-asset with zero token movement — settling the lesser of the requested amount, the supply balance, and the debt owed. The controller uses this in `repay_debt_with_collateral` to close debt straight out of collateral without round-tripping tokens.
-- `seize_positions` removes a batch of seized liquidation or bad-debt positions; entries targeting the same hub-asset apply sequentially. For a debt position, the pool socializes residual debt by lowering the supply index, floored at `SUPPLY_INDEX_FLOOR_RAW`; for a deposit position, it moves the dust into revenue. The controller then clears the seized position from its account map. See [[Risk and Liquidations]].
+Reserve views return booked cash. Ordinary pool amount, revenue, rate, and utilization views use stored indexes. Bulk index views project accrued indexes to the current ledger without writing them. A view is therefore not a guarantee of the amount or liquidity available to a later transaction.
 
-## Maintenance and upgrade
+A pool upgrade changes the code serving every market. Market separation is an accounting boundary, not separate upgrade authority.
 
-`update_indexes(hub_asset)` syncs and persists a market's indexes and returns a snapshot. `upgrade(new_wasm_hash)` upgrades the pool WASM. Both are owner-gated. A pool WASM upgrade affects every market row at once, since storage keys separate market accounting rather than separate contract code.
+## References
 
-## See also
-
-- [[Controller]]
-- [[Architecture Overview]]
-- [[Flash Loans and Strategies]]
+- [Architecture reference](https://github.com/XOXNO/rs-lending-xlm/blob/main/docs/reference/architecture.md)
+- [Endpoint reference](https://github.com/XOXNO/rs-lending-xlm/blob/main/docs/reference/endpoints.md)
 - [[Accounting and Numeric Domains]]
+- [[Governance and Timelock]]
