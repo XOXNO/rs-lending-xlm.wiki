@@ -56,9 +56,3 @@ Governance roles, code upgrades, token behavior, oracle sources, and external in
 Required prices fail closed when their configured sources are unusable. When two sources are configured, both must pass the checks; one surviving source is not a fallback. Single-source configurations also exist. Price failure can block liquidation and other valuation-dependent actions. See [[Oracle System]] for pricing requirements and which actions avoid price reads.
 
 Global pause does not disable every exit or recovery action. Listing flags, liquidity, and price availability impose separate restrictions, and interest continues while a listing is paused. [[Risk and Liquidations]] describes the relevant controls.
-
-## Audit and verification records
-
-The repository [audit records](https://github.com/XOXNO/rs-lending-xlm/tree/main/docs/audit) identify each retained review's source revision, scope, evidence, and finding dispositions. The controller review records include source at `a2afb21cc826f79679d7f421b89eca046ff09e2c`; the public-mutation and pool-accounting records review `99613335b410f70ff42dd99d13ff530f6adaee67`.
-
-These records describe selected historical source reviews. They do not certify the current code, deployed contracts, active configuration, or every dependency. Test counts belong to their reviewed revisions and overlapping scopes; they are not a combined assurance score. [[Formal Verification]] and [[Testing and Quality]] explain the additional evidence and its limits.

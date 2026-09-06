@@ -58,7 +58,7 @@ sequenceDiagram
     Receiver->>Receiver: Execute logic and approve repayment
     Pool->>Pool: Require unchanged post-payout balance
     Pool->>Receiver: Pull principal plus fee
-    Pool->>Pool: Require exact final balance; book fee
+    Pool->>Pool: Require exact final balance and book fee
     Pool-->>Controller: Return charged fee
 ```
 
